@@ -1,5 +1,6 @@
 import Foundation
 import os
+import QuartzCore
 
 #if canImport(IDevice)
 import IDevice
@@ -51,6 +52,13 @@ final class CoreDeviceInput {
     private var gateWorkItem: DispatchWorkItem?
     /// Why the last attempt failed, so status surfaces can say it.
     private var lastFailure: String?
+    /// Somebody is watching: keep the gate open past the idle timer.
+    private var displayWanted = false
+    private var readerThread: Thread?
+    private var readerDone: DispatchSemaphore?
+    private let readerLock = NSLock()
+    private var readerStop = false
+    private var sentConfig = false
 
     private init() {}
 
@@ -123,6 +131,60 @@ final class CoreDeviceInput {
 
     /// Whether the path may be worth trying right now (not cooling down).
     var usable: Bool { Date() >= cooldownUntil }
+
+    // MARK: - Display stream
+
+    /// Frames from the device's own display stream, as AVCC access units
+    /// (4-byte length-prefixed NALs, parameter sets removed): the same shape
+    /// the screenshot encoders hand the stream. Called on the reader thread.
+    static var onDisplayFrame: ((Data, Bool, UInt64) -> Void)?
+    /// The stream's VPS/SPS/PPS (Annex-B), once, before the first frame.
+    static var onDisplayConfig: ((Data) -> Void)?
+    /// Diagnostics for the runner's log (the app's own os_log doesn't reach
+    /// the RPC logs view).
+    static var onDebug: ((String) -> Void)?
+
+    /// Keep the display stream open while somebody is watching. It shares the
+    /// HID gate's media stream, so input events stay authenticated too.
+    func startDisplay() -> Bool {
+        queue.sync {
+            displayWanted = true
+            // A close scheduled when the last viewer left must not take the
+            // stream away from this one.
+            gateWorkItem?.cancel()
+            guard ensureSession(), ensureGate() else {
+                displayWanted = false
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Stop asking for the display stream; the gate closes after its idle.
+    func stopDisplay() {
+        queue.sync {
+            displayWanted = false
+            scheduleGateIdle()
+        }
+    }
+
+    /// Ask the device for an IDR (RTCP PLI), for a viewer that joined late or
+    /// dropped a frame. A no-op until the stream's first RTP packet.
+    func requestKeyframe() {
+        queue.async { [self] in
+            guard let gate else { return }
+            let sourcePort = display_gate_video_source_port_rsd(gate)
+            guard sourcePort > 0 else { return }
+            // The device's RTCP port is not named in the negotiation answer.
+            // KeyFrameInterval is 0, so a PLI is the only way a late viewer
+            // can start; the caller retries once a second.
+            if let err = display_gate_request_keyframe_rsd(gate, sourcePort) {
+                let message = errorMessage(err)
+                Self.log.info("CoreDeviceInput: keyframe request failed: \(message)")
+                Self.onDebug?("PLI to \(sourcePort) failed: \(message)")
+            }
+        }
+    }
 
     /// What the path looks like right now, for status surfaces (device_info,
     /// the /remote status line). Cheap: one file check and queue state.
@@ -282,13 +344,16 @@ final class CoreDeviceInput {
             return false
         }
         gate = newGate
+        if let newGate { startReader(newGate) }
         return true
     }
 
     /// Close the gate after `gateIdle` without events (its encoder load isn't
-    /// free); the session itself stays for the next burst.
+    /// free); the session itself stays for the next burst. A watching page
+    /// keeps it open: its frames are the point.
     private func scheduleGateIdle() {
         gateWorkItem?.cancel()
+        guard !displayWanted else { return }
         let item = DispatchWorkItem { [weak self] in
             self?.closeGate()
         }
@@ -299,9 +364,139 @@ final class CoreDeviceInput {
     private func closeGate() {
         guard let gate else { return }
         self.gate = nil
+        // The reader blocks on the handle: let it finish before freeing.
+        stopReader()
         if let err = display_gate_stop_rsd(gate) {
             Self.log.info("CoreDeviceInput: gate stop: \(self.errorMessage(err))")
         }
+    }
+
+    // MARK: - Display reader
+
+    /// Read the gate's video socket on its own thread until stopped. The HID
+    /// path never waits on it: reads time out after 200 ms.
+    private func startReader(_ gate: OpaquePointer) {
+        stopReader()
+        sentConfig = false
+        readerLock.lock()
+        readerStop = false
+        readerLock.unlock()
+        let done = DispatchSemaphore(value: 0)
+        readerDone = done
+        let thread = Thread { [weak self] in
+            self?.readLoop(gate)
+            done.signal()
+        }
+        thread.name = "loopctrl.coredevice-display"
+        thread.qualityOfService = .userInitiated
+        readerThread = thread
+        thread.start()
+    }
+
+    private func stopReader() {
+        readerLock.lock()
+        readerStop = true
+        readerLock.unlock()
+        _ = readerDone?.wait(timeout: .now() + 1)
+        readerThread = nil
+        readerDone = nil
+    }
+
+    private func readerStopped() -> Bool {
+        readerLock.lock()
+        defer { readerLock.unlock() }
+        return readerStop
+    }
+
+    private func readLoop(_ gate: OpaquePointer) {
+        var buffer = Data()
+        while !readerStopped() {
+            var data: UnsafeMutablePointer<UInt8>?
+            var length: UInt = 0
+            let error = display_gate_read_rsd(gate, 200, &data, &length)
+            if let error {
+                let message = errorMessage(error)
+                Self.log.info("CoreDeviceInput: display read failed: \(message)")
+                Self.onDebug?("display read failed: \(message)")
+                break
+            }
+            guard let data, length > 0 else { continue }
+            buffer.append(data, count: Int(length))
+            idevice_bytes_free(data, length)
+            while let unit = nextAccessUnit(&buffer) {
+                deliver(unit, gate: gate)
+            }
+        }
+    }
+
+    /// Everything up to the next access-unit delimiter (the AUD the
+    /// depacketizer inserts between frames), or nil while incomplete.
+    private func nextAccessUnit(_ buffer: inout Data) -> Data? {
+        let bytes = [UInt8](buffer)
+        var starts: [Int] = []
+        var i = 0
+        while i + 3 <= bytes.count {
+            if bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 1,
+               i + 5 < bytes.count, bytes[i + 3] == 0x46, bytes[i + 4] == 0x01 {
+                starts.append(i)
+                i += 5
+            } else {
+                i += 1
+            }
+        }
+        let cut: Int
+        if starts.count >= 2 { cut = starts[1] }
+        else if starts.count == 1, starts[0] > 0 { cut = starts[0] }
+        else { return nil }
+        let unit = Data(buffer.prefix(cut))
+        buffer.removeFirst(cut)
+        return unit
+    }
+
+    /// Hand one access unit over as AVCC. The decoder configuration carries
+    /// the parameter sets, so they and the AUD stay out of the sample.
+    private func deliver(_ annexB: Data, gate: OpaquePointer) {
+        if !sentConfig {
+            var sets: UnsafeMutablePointer<UInt8>?
+            var setsLength: UInt = 0
+            if display_gate_parameter_sets_rsd(gate, &sets, &setsLength) == nil,
+               let sets, setsLength > 0 {
+                let blob = Data(bytes: sets, count: Int(setsLength))
+                idevice_bytes_free(sets, setsLength)
+                Self.onDisplayConfig?(blob)
+                sentConfig = true
+            }
+        }
+
+        var samples: [(start: Int, end: Int)] = []
+        let bytes = [UInt8](annexB)
+        var i = 0
+        while i + 3 <= bytes.count {
+            if bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 1 {
+                let start = (i > 0 && bytes[i - 1] == 0) ? i - 1 : i
+                samples.append((start, i + 3))
+                i += 3
+            } else {
+                i += 1
+            }
+        }
+
+        var out = Data(capacity: annexB.count)
+        var keyframe = false
+        for (index, nal) in samples.enumerated() {
+            let end = index + 1 < samples.count ? samples[index + 1].start : bytes.count
+            var last = end
+            while last > nal.end, bytes[last - 1] == 0 { last -= 1 }
+            guard last > nal.end else { continue }
+            let type = (bytes[nal.end] >> 1) & 0x3f
+            if type == 35 || type == 32 || type == 33 || type == 34 { continue }
+            var length = UInt32(last - nal.end).bigEndian
+            withUnsafeBytes(of: &length) { out.append(contentsOf: $0) }
+            out.append(contentsOf: bytes[nal.end..<last])
+            if type <= 31, type >= 16 { keyframe = true }
+        }
+        guard !out.isEmpty else { return }
+        Self.onDisplayFrame?(out, keyframe, UInt64(CACurrentMediaTime() * 1_000_000))
     }
 
     private func teardownAll(cooldown: Bool) {
@@ -369,6 +564,15 @@ final class CoreDeviceInput {
     }
 
     private static let log = Logger(subsystem: "top.ebato.loopctrl", category: "coredevice-input")
+    static var onDisplayFrame: ((Data, Bool, UInt64) -> Void)?
+    static var onDisplayConfig: ((Data) -> Void)?
+    /// Diagnostics for the runner's log (the app's own os_log doesn't reach
+    /// the RPC logs view).
+    static var onDebug: ((String) -> Void)?
+
+    func startDisplay() -> Bool { false }
+    func stopDisplay() {}
+    func requestKeyframe() {}
     func tap(x: Double, y: Double, width: Double, height: Double) -> Bool { false }
     func drag(fromX: Double, fromY: Double, toX: Double, toY: Double,
               width: Double, height: Double, duration: Double) -> Bool { false }

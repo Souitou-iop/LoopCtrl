@@ -13,23 +13,23 @@ index 93d2ca8..98f024f 100644
  cryptexd = ["idevice/cryptexd", "rsd", "tss"]
 diff --git a/ffi/src/core_device/display_stream.rs b/ffi/src/core_device/display_stream.rs
 new file mode 100644
-index 0000000..74ea827
+index 0000000..2988e7c
 --- /dev/null
 +++ b/ffi/src/core_device/display_stream.rs
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,387 @@
 +// Jackson Coxson
 +//
-+// FFI for the displayservice screen media stream. The consumer here is the
-+// HID authentication gate: dtuhidd drops synthetic Indigo events unless a
-+// media stream is active, while its RTP payload can simply be discarded.
++// FFI for the displayservice screen media stream. It serves two consumers:
++// the HID authentication gate (dtuhidd drops synthetic Indigo events unless a
++// media stream is active) and the remote-control page, which wants the frames.
 +// Starting it mirrors idevice-tools' start_screen_media_stream, which mirrors
 +// what Device Hub sends: `clientSupportedFeatures` = 140, an audio stream
 +// first to establish the screen-sharing session, then video on the same
 +// `clientSessionID`.
 +
 +use idevice::core_device::display_stream::{
-+    build_screen_audio_offer, build_screen_video_offer, build_start_audio_parameters,
-+    build_start_video_parameters, CallInfoBlob, DisplayServiceClient,
++    build_pli, build_screen_audio_offer, build_screen_video_offer, build_start_audio_parameters,
++    build_start_video_parameters, CallInfoBlob, DisplayServiceClient, HevcDepacketizer, RtpPacket,
 +};
 +use idevice::{IdeviceError, ReadWrite};
 +
@@ -61,7 +61,8 @@ index 0000000..74ea827
 +
 +/// An active screen media stream. Holds the displayservice client and the two
 +/// UDP sockets the device sends RTP to; as long as this handle lives, the HID
-+/// authentication gate stays open. Incoming RTP is discarded.
++/// authentication gate stays open. The video socket is read on demand so the
++/// frames can also be handed to a remote-control page.
 +#[cfg(all(
 +    feature = "core_device",
 +    feature = "core_device_proxy",
@@ -70,7 +71,14 @@ index 0000000..74ea827
 +pub struct DisplayGateHandle {
 +    client: DisplayServiceClient<Box<dyn ReadWrite>>,
 +    _audio_udp: idevice::tcp::handle::UdpSocketHandle,
-+    _video_udp: idevice::tcp::handle::UdpSocketHandle,
++    video_udp: idevice::tcp::handle::UdpSocketHandle,
++    depacketizer: HevcDepacketizer,
++    /// The SSRC this endpoint declared in the offer; RTCP feedback names it.
++    our_ssrc: u32,
++    /// The device's RTP SSRC, learned from the first packet.
++    media_ssrc: Option<u32>,
++    /// The device's RTP source port, for RTCP feedback.
++    source_port: Option<u16>,
 +}
 +
 +/// Starts the screen media stream (audio + video) over an RSD connection
@@ -171,7 +179,11 @@ index 0000000..74ea827
 +        Ok(DisplayGateHandle {
 +            client,
 +            _audio_udp: audio_udp,
-+            _video_udp: video_udp,
++            video_udp,
++            depacketizer: HevcDepacketizer::new(),
++            our_ssrc,
++            media_ssrc: None,
++            source_port: None,
 +        })
 +    });
 +
@@ -182,6 +194,185 @@ index 0000000..74ea827
 +        }
 +        Err(e) => ffi_err!(e),
 +    }
++}
++
++/// Frees bytes handed out by this module (`display_gate_read_rsd`,
++/// `display_gate_parameter_sets_rsd`).
++///
++/// # Safety
++/// `data` must come from one of those functions with the same `len`, and must
++/// not be used afterwards.
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn idevice_bytes_free(data: *mut u8, len: usize) {
++    if data.is_null() {
++        return;
++    }
++    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(data, len)) });
++}
++
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++unsafe fn hand_out(bytes: Vec<u8>, data: *mut *mut u8, len: *mut usize) {
++    let boxed: Box<[u8]> = bytes.into_boxed_slice();
++    unsafe {
++        *len = boxed.len();
++        *data = Box::into_raw(boxed) as *mut u8;
++    }
++}
++
++/// Reads the next piece of the device's HEVC stream (Annex-B NAL units),
++/// waiting up to `timeout_ms` for a datagram. A datagram that completes no
++/// NAL returns null data with no error, the same as a timeout — call again.
++///
++/// # Safety
++/// `handle` must be a valid gate handle; `data`/`len` must be valid pointers.
++/// The returned buffer is freed with [`idevice_bytes_free`].
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn display_gate_read_rsd(
++    handle: *mut DisplayGateHandle,
++    timeout_ms: u32,
++    data: *mut *mut u8,
++    len: *mut usize,
++) -> *mut IdeviceFfiError {
++    if handle.is_null() || data.is_null() || len.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    unsafe {
++        *data = std::ptr::null_mut();
++        *len = 0;
++    }
++    let gate = unsafe { &mut *handle };
++
++    let res: Result<Option<Vec<u8>>, IdeviceError> = run_sync_local(async {
++        let wait = std::time::Duration::from_millis(timeout_ms.max(1) as u64);
++        match tokio::time::timeout(wait, gate.video_udp.recv()).await {
++            Ok(Ok(datagram)) => {
++                let Some(packet) = RtpPacket::parse(&datagram.data) else {
++                    return Ok(None);
++                };
++                if gate.media_ssrc.is_none() {
++                    gate.media_ssrc = Some(packet.ssrc);
++                }
++                if gate.source_port.is_none() {
++                    gate.source_port = Some(datagram.source_port);
++                }
++                gate.depacketizer
++                    .push(packet.sequence_number, packet.timestamp, packet.payload);
++                let out = gate.depacketizer.take_output();
++                Ok(if out.is_empty() { None } else { Some(out) })
++            }
++            Ok(Err(e)) => Err(IdeviceError::InternalError(format!("udp recv: {e:?}"))),
++            // Nothing arrived in time: the screen may simply be still.
++            Err(_) => Ok(None),
++        }
++    });
++
++    match res {
++        Ok(Some(bytes)) => {
++            unsafe { hand_out(bytes, data, len) };
++            std::ptr::null_mut()
++        }
++        Ok(None) => std::ptr::null_mut(),
++        Err(e) => ffi_err!(e),
++    }
++}
++
++/// The stream's VPS/SPS/PPS as one Annex-B blob, once all three have arrived.
++/// Null and 0 before that. Freed with [`idevice_bytes_free`].
++///
++/// # Safety
++/// `handle` must be a valid gate handle; `data`/`len` must be valid pointers.
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn display_gate_parameter_sets_rsd(
++    handle: *mut DisplayGateHandle,
++    data: *mut *mut u8,
++    len: *mut usize,
++) -> *mut IdeviceFfiError {
++    if handle.is_null() || data.is_null() || len.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    unsafe {
++        *data = std::ptr::null_mut();
++        *len = 0;
++    }
++    let gate = unsafe { &*handle };
++    let (vps, sps, pps) = gate.depacketizer.parameter_sets();
++    let (Some(vps), Some(sps), Some(pps)) = (vps, sps, pps) else {
++        return std::ptr::null_mut();
++    };
++    let mut out = Vec::with_capacity(vps.len() + sps.len() + pps.len() + 12);
++    for nal in [vps, sps, pps] {
++        out.extend_from_slice(&[0, 0, 0, 1]);
++        out.extend_from_slice(nal);
++    }
++    unsafe { hand_out(out, data, len) };
++    std::ptr::null_mut()
++}
++
++/// Asks the device for an IDR (RTCP PLI) so a viewer that joined late, or
++/// dropped a frame, can start decoding. `destination_port` is the device's
++/// RTCP port.
++///
++/// # Safety
++/// `handle` must be a valid gate handle.
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn display_gate_request_keyframe_rsd(
++    handle: *mut DisplayGateHandle,
++    destination_port: u16,
++) -> *mut IdeviceFfiError {
++    if handle.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let gate = unsafe { &*handle };
++    let Some(media_ssrc) = gate.media_ssrc else {
++        return ffi_err!(IdeviceError::InternalError("no RTP yet".into()));
++    };
++    let pli = build_pli(gate.our_ssrc, media_ssrc);
++    match run_sync_local(async { gate.video_udp.send_to(destination_port, pli).await }) {
++        Ok(()) => std::ptr::null_mut(),
++        Err(e) => ffi_err!(IdeviceError::InternalError(format!("send PLI: {e:?}"))),
++    }
++}
++
++/// The source port the device's RTP comes from, 0 before the first packet.
++/// RTCP goes to the port next to it.
++///
++/// # Safety
++/// `handle` must be a valid gate handle.
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn display_gate_video_source_port_rsd(handle: *const DisplayGateHandle) -> u16 {
++    if handle.is_null() {
++        return 0;
++    }
++    unsafe { (*handle).source_port.unwrap_or(0) }
 +}
 +
 +/// Stops the screen media stream and frees the gate handle
@@ -487,3 +678,25 @@ index 7bb5ea9..21c4ed0 100644
  pub mod file_service;
 +pub mod hid;
  pub mod icon_service;
+diff --git a/idevice/src/services/core_device/display_stream/hevc.rs b/idevice/src/services/core_device/display_stream/hevc.rs
+index f0e4dc2..75665c5 100644
+--- a/idevice/src/services/core_device/display_stream/hevc.rs
++++ b/idevice/src/services/core_device/display_stream/hevc.rs
+@@ -259,6 +259,17 @@ impl HevcDepacketizer {
+     pub fn has_parameter_sets(&self) -> bool {
+         self.vps.is_some() && self.sps.is_some() && self.pps.is_some()
+     }
++
++    /// The parameter sets seen so far, for consumers that build their own
++    /// decoder configuration (CMVideoFormatDescription, hvcC) instead of
++    /// decoding the Annex-B stream directly.
++    pub fn parameter_sets(&self) -> (Option<&[u8]>, Option<&[u8]>, Option<&[u8]>) {
++        (
++            self.vps.as_deref(),
++            self.sps.as_deref(),
++            self.pps.as_deref(),
++        )
++    }
+ }
+ 
+ /// RTP sequence-number comparison with 16-bit wraparound (RFC 1982). Returns

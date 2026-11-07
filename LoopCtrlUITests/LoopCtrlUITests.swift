@@ -1714,6 +1714,13 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
             guard let frame, let image = frame.image.cgImage else { return nil }
             return (image, frame.jpeg, scale)
         }
+        // The device's own display stream, when the CoreDevice path is up:
+        // HEVC frames straight from the phone, no screenshots.
+        CoreDeviceInput.onDebug = { ScreenStream.shared.log($0) }
+        CoreDeviceInput.onDisplayConfig = { ScreenStream.shared.nativeConfig($0) }
+        CoreDeviceInput.onDisplayFrame = { data, keyframe, micros in
+            ScreenStream.shared.nativeFrame(data, keyframe: keyframe, micros: micros)
+        }
         // Cut click-to-reflect latency: when a UI-mutating RPC completes,
         // capture a fresh frame instead of waiting for the next tick.
         srv.onRPCUIChanged = { ScreenStream.shared.nudge() }

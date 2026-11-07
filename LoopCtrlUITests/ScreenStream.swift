@@ -103,6 +103,12 @@ final class ScreenStream {
     private var broadcastSync: DispatchSourceTimer?
     private var lastLanes: [BroadcastWire.Lane] = []
     private var lastHeartbeat: CFTimeInterval = 0
+    /// The last keyframe asked of the device's own stream (RTCP PLI).
+    private var nativeKeyAt: CFTimeInterval = 0
+    /// The device stream's decoder configuration, replayed to lanes that
+    /// join after it was first read.
+    private var nativeConfigCache: [String: Any]?
+    private var loggedFirstNative = false
     static let heartbeatInterval: CFTimeInterval = 3
     /// The last frame came out (nearly) black: an app that hides its screen
     /// from capture (banking, payment), so viewers fall back to outlines.
@@ -157,8 +163,24 @@ final class ScreenStream {
             self.viewers[id] = viewer
             let lane = self.lane(for: viewer, quality: request.quality)
             viewer.lane = lane
+            // Decide the lane's source before the viewer is attached: a
+            // cached configuration can then be set on the lane without
+            // writing to a connection whose HELLO hasn't gone out yet.
+            if lane.native {
+                if let config = self.nativeConfigCache { lane.nativeConfig(config) }
+            } else if lane.codec == .hevc, self.broadcast == nil,
+                      CoreDeviceInput.shared.startDisplay() {
+                lane.native = true
+                lane.forceKeyframe = false
+                if let config = self.nativeConfigCache { lane.nativeConfig(config) }
+            }
             lane.viewers.append(viewer)
             lane.forceKeyframe = true
+            // The device's own HEVC stream replaces the screenshot encoder
+            // for this lane: full rate, no capture. Falls back silently when
+            // the CoreDevice path is unavailable (no pairing record, tunnel
+            // down, or a broadcast already supplying frames).
+            if lane.native { CoreDeviceInput.shared.requestKeyframe() }
             if let workers = request.workers { self.workerCount = min(max(workers, 1), 3) }
             self.log("viewer joined lane \(lane.id) (\(self.viewers.count) watching, \(request.quality.rawValue), "
                      + "\(request.codec.rawValue)\(request.acks ? ", acknowledging" : "")"
@@ -169,7 +191,7 @@ final class ScreenStream {
             }
             viewer.start(onClose: { self.queue.async { self.remove(id) } })
             if let config = lane.config { viewer.sendConfig(config) }
-            viewer.sendState(self.stateFields())
+            self.sendStateToViewers()
             Self.onViewersChange?(self.viewers.count)
             self.startCaptureIfNeeded()
             self.startController()
@@ -210,7 +232,9 @@ final class ScreenStream {
             }
         }
         log("viewer left (\(viewers.count) watching)")
+        self.sendStateToViewers()
         Self.onViewersChange?(viewers.count)
+        if !lanes.contains(where: \.native) { CoreDeviceInput.shared.stopDisplay() }
         if viewers.isEmpty {
             pools.removeAll()
             controller?.cancel()
@@ -245,7 +269,8 @@ final class ScreenStream {
         var fields = RemoteSession.shared.state()
         fields["hidden"] = .bool(screenHidden)
         fields["page"] = .int(PageUpdate.servedVersion)
-        fields["source"] = .string(broadcast == nil ? "capture" : "broadcast")
+        let native = lanes.contains(where: \.native)
+        fields["source"] = .string(native ? "device" : (broadcast == nil ? "capture" : "broadcast"))
         if let lan = Self.lanEndpoints?(), !lan.isEmpty { fields["lan"] = .array(lan.map(JSONValue.string)) }
         return fields
     }
@@ -274,7 +299,7 @@ final class ScreenStream {
         queue.async {
             guard !self.lanes.isEmpty else { return }
             self.log("\(reason): starting the encoders afresh")
-            for lane in self.lanes { lane.restart(nil) }
+            for lane in self.lanes where !lane.native { lane.restart(nil) }
             self.wake.signal()
         }
     }
@@ -295,6 +320,14 @@ final class ScreenStream {
             for viewer in self.viewers.values where viewer.stuck {
                 self.log("a viewer took nothing for \(Int(Viewer.stuckAfter)) s: closing its stream")
                 viewer.close()
+            }
+            // A native viewer with nothing on screen waits for a keyframe;
+            // the device makes one only when asked, so ask again every second.
+            let now = CACurrentMediaTime()
+            if now - self.nativeKeyAt > 1,
+               self.lanes.contains(where: { $0.native && $0.viewers.contains(where: \.waitingForKeyframe) }) {
+                self.nativeKeyAt = now
+                CoreDeviceInput.shared.requestKeyframe()
             }
         }
         timer.resume()
@@ -536,6 +569,114 @@ final class ScreenStream {
         for viewer in viewers.values { viewer.sendState(state) }
     }
 
+    // MARK: - From the device's own display stream
+
+    /// The stream's decoder configuration (VPS/SPS/PPS as Annex-B), once,
+    /// before its first frame.
+    func nativeConfig(_ annexB: Data) {
+        queue.async { self.applyNativeConfig(annexB) }
+    }
+
+    /// One encoded access unit, already AVCC, from CoreDeviceInput's reader.
+    func nativeFrame(_ unit: Data, keyframe: Bool, micros: UInt64) {
+        queue.async {
+            guard self.broadcast == nil else { return }
+            if !self.loggedFirstNative {
+                self.loggedFirstNative = true
+                var nals: [String] = []
+                var i = 0
+                let bytes = [UInt8](unit)
+                while i + 5 <= bytes.count {
+                    let length = Int(bytes[i]) << 24 | Int(bytes[i + 1]) << 16
+                        | Int(bytes[i + 2]) << 8 | Int(bytes[i + 3])
+                    guard length > 0, i + 4 + length <= bytes.count else { break }
+                    nals.append("\(((bytes[i + 4] >> 1) & 0x3f)):\(length)")
+                    i += 4 + length
+                }
+                self.log("native first frame \(unit.count)B, key \(keyframe), nals \(nals.joined(separator: ","))")
+            }
+            let base = UInt64(self.started * 1_000_000)
+            let stamp = micros > base ? micros - base : 0
+            for lane in self.lanes where lane.native {
+                lane.broadcastFrame(unit, keyframe: keyframe, micros: stamp)
+            }
+            self.changedAt = CACurrentMediaTime()
+        }
+    }
+
+    private func applyNativeConfig(_ annexB: Data) {
+        guard broadcast == nil, let format = Self.hevcFormat(annexB) else { return }
+        let dims = CMVideoFormatDescriptionGetDimensions(format)
+        guard dims.width > 0, dims.height > 0,
+              let atoms = CMFormatDescriptionGetExtension(
+                format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Any],
+              let hvcC = atoms["hvcC"] as? Data else { return }
+        // The device pads its stream up to a multiple of 16; the real screen
+        // is point size at panel scale, and the page crops the padding.
+        let screen = DispatchQueue.main.sync {
+            (Double(UIScreen.main.bounds.width), Double(UIScreen.main.bounds.height), Double(UIScreen.main.scale))
+        }
+        let cropWidth = Int((screen.0 * screen.2).rounded())
+        let cropHeight = Int((screen.1 * screen.2).rounded())
+        let fresh: [String: Any] = [
+            "codec": ScreenStreamSealer.codecString(hvcC: hvcC),
+            "width": Int(dims.width), "height": Int(dims.height),
+            "crop_width": cropWidth, "crop_height": cropHeight,
+            "point_width": screen.0, "point_height": screen.1,
+            "description": hvcC.base64EncodedString(),
+        ]
+        for lane in lanes where lane.native { lane.nativeConfig(fresh) }
+        nativeConfigCache = fresh
+        log("native display: \(dims.width)x\(dims.height) (\(hvcC.count)B hvcC), crop \(cropWidth)x\(cropHeight)")
+    }
+
+    /// A format description from Annex-B VPS/SPS/PPS, so CoreMedia builds the
+    /// hvcC for us instead of a hand-rolled parser.
+    private static func hevcFormat(_ annexB: Data) -> CMFormatDescription? {
+        let bytes = [UInt8](annexB)
+        var nals: [[UInt8]] = []
+        var current: [UInt8] = []
+        var i = 0
+        while i + 3 <= bytes.count {
+            if bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 1 {
+                // A 4-byte start code's leading zero has already been
+                // appended: it is not part of the parameter set.
+                if current.last == 0 { current.removeLast() }
+                if !current.isEmpty { nals.append(current) }
+                current = []
+                i += 3
+            } else {
+                current.append(bytes[i])
+                i += 1
+            }
+        }
+        // The loop stops once fewer than three bytes are left; they are
+        // still part of the last NAL (two, on a PPS of eight).
+        while i < bytes.count {
+            current.append(bytes[i])
+            i += 1
+        }
+        if !current.isEmpty { nals.append(current) }
+        nals = nals.filter { $0.count > 2 }
+        guard nals.count >= 3 else { return nil }
+
+        func nest(_ index: Int, _ pointers: [UnsafePointer<UInt8>], _ sizes: [Int]) -> CMFormatDescription? {
+            if index == nals.count {
+                var format: CMFormatDescription?
+                let status = CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    allocator: nil, parameterSetCount: nals.count,
+                    parameterSetPointers: pointers, parameterSetSizes: sizes,
+                    nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &format)
+                return status == noErr ? format : nil
+            }
+            return nals[index].withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return nil }
+                return nest(index + 1, pointers + [base], sizes + [buffer.count])
+            }
+        }
+        return nest(0, [], [])
+    }
+
     // MARK: - Capture
 
     /// Capture runs on `workerCount` threads, paced to the frame rate in
@@ -545,6 +686,7 @@ final class ScreenStream {
     /// start; one that finishes after a later one is dropped.
     private func startCaptureIfNeeded() {
         guard broadcast == nil else { return }
+        guard !lanes.allSatisfy(\.native) else { return }
         if activeWorkers == 0 {
             captures = 0
             captureTime = 0
@@ -573,30 +715,34 @@ final class ScreenStream {
             var slot: CFTimeInterval = 0
             var seq: UInt64 = 0
             queue.sync {
-                if viewers.isEmpty || activeWorkers > workerCount || broadcast != nil {
+                // No screenshot work left: every lane is fed by the device's
+                // own stream (or nobody is watching).
+                if viewers.isEmpty || lanes.allSatisfy(\.native)
+                    || activeWorkers > workerCount || broadcast != nil {
                     activeWorkers -= 1
                     stop = true
                     if activeWorkers == 0, viewers.isEmpty { log("capture stopped") }
                     return
                 }
-                fps = lanes.map(\.quality.fps).max() ?? 30
-                jpegQuality = lanes.map(\.quality.jpegQuality).max() ?? 0.5
+                let shotLanes = lanes.filter { !$0.native }
+                fps = shotLanes.map(\.quality.fps).max() ?? 30
+                jpegQuality = shotLanes.map(\.quality.jpegQuality).max() ?? 0.5
                 // A viewer waiting for a keyframe (it missed frames, or its
                 // decoder did) gets one even if the screen is still, at most
                 // once a second, until it has one. Otherwise a still screen
                 // leaves it showing an old picture for good.
                 let now = CACurrentMediaTime()
-                for lane in lanes where !lane.forceKeyframe && now - lane.lastForcedAt > 1
+                for lane in shotLanes where !lane.forceKeyframe && now - lane.lastForcedAt > 1
                     && lane.viewers.contains(where: \.waitingForKeyframe) {
                     lane.forceKeyframe = true
                     lane.lastForcedAt = now
                 }
                 // A frame now would only queue behind the ones in flight to
                 // every viewer, or the owner has paused remote viewing.
-                paused = RemoteSession.shared.paused || lanes.allSatisfy(\.behind)
+                paused = RemoteSession.shared.paused || shotLanes.allSatisfy(\.behind)
                 if !paused {
                     slot = max(now, nextSlot)
-                    let idle = now - changedAt > Self.idleAfter && !lanes.contains(where: \.forceKeyframe)
+                    let idle = now - changedAt > Self.idleAfter && !shotLanes.contains(where: \.forceKeyframe)
                     nextSlot = slot + 1 / (idle ? min(fps, Self.idleFPS) : fps)
                     captureSeq += 1
                     seq = captureSeq
@@ -657,6 +803,7 @@ final class ScreenStream {
         pointSize = (Double(cg.width) / max(scale, 1), Double(cg.height) / max(scale, 1))
         var drawn: [Size: CVPixelBuffer] = [:]
         for lane in lanes {
+            if lane.native { continue }
             if lane.behind { continue }
             if !lane.forceKeyframe, let jpeg, jpeg == lane.lastJPEG { continue }
             let (width, height) = Self.fit(width: cg.width, height: cg.height, longSide: lane.quality.longSide)
@@ -734,13 +881,24 @@ final class ScreenStream {
         hevcUnavailable = true
         for lane in lanes where lane.codec == .hevc {
             lane.codec = .h264
+            lane.native = false
             lane.restart(nil)
         }
+        if !lanes.contains(where: \.native) { CoreDeviceInput.shared.stopDisplay() }
     }
 
     fileprivate var currentPointSize: (Double, Double) { pointSize }
 
-    fileprivate func keyframeWanted() { wake.signal() }
+    fileprivate func keyframeWanted() {
+        wake.signal()
+        // A native lane can't be told to make one by the encoder: ask the
+        // device (RTCP PLI), at most once a second.
+        guard lanes.contains(where: \.native) else { return }
+        let now = CACurrentMediaTime()
+        guard now - nativeKeyAt > 1 else { return }
+        nativeKeyAt = now
+        CoreDeviceInput.shared.requestKeyframe()
+    }
 
     private func logStats() {
         let now = CACurrentMediaTime()
@@ -793,6 +951,9 @@ private final class Lane {
     var bitrate: Int
     var forceKeyframe = true
     var lastForcedAt: CFTimeInterval = 0
+    /// Fed by the device's own display stream instead of a screenshot
+    /// encoder: no capture, no encode, frames arrive already compressed.
+    var native = false
     /// The picture this lane last encoded (as JPEG bytes), so a still screen
     /// costs it nothing.
     var lastJPEG: Data?
@@ -987,6 +1148,14 @@ private final class Lane {
             "point_width": c.pointWidth, "point_height": c.pointHeight,
             "description": c.description.base64EncodedString(),
         ]
+        guard config.map({ NSDictionary(dictionary: $0) != NSDictionary(dictionary: fresh) }) ?? true else { return }
+        config = fresh
+        for viewer in viewers { viewer.sendConfig(fresh) }
+    }
+
+    /// The device's own stream (CoreDevice displayservice) is now feeding
+    /// this lane: a configuration built from its VPS/SPS/PPS.
+    func nativeConfig(_ fresh: [String: Any]) {
         guard config.map({ NSDictionary(dictionary: $0) != NSDictionary(dictionary: fresh) }) ?? true else { return }
         config = fresh
         for viewer in viewers { viewer.sendConfig(fresh) }

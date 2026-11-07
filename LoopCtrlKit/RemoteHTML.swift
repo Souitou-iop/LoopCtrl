@@ -192,6 +192,12 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .screen { position: relative; height: 100%; max-width: calc(100% - 20px); margin: 0 10px; aspect-ratio: var(--ar, 0.46); border-radius: 22px; overflow: visible;
   background: #000; box-shadow: 0 0 0 1px var(--screen-edge), 0 12px 40px rgba(0,0,0,.18); touch-action: none; user-select: none; -webkit-user-select: none; }
 .screen > canvas, .screen > video { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: inherit; }
+/* The device's own stream can be padded to a macroblock multiple (a few
+   pixels on the right and bottom). The picture is scaled past the screen
+   box and clipped, so the visible frame is exactly the screen. */
+.screen > .fit { position: absolute; inset: 0; overflow: hidden; border-radius: inherit; }
+.screen > .fit > canvas, .screen > .fit > video {
+  position: absolute; left: 0; top: 0; width: var(--vw, 100%); height: var(--vh, 100%); border-radius: inherit; }
 #video, #mse { object-fit: fill; }
 #overlay { cursor: pointer; }
 /* Physical side buttons along the left and right edges of the phone frame:
@@ -585,8 +591,10 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
         <button class="hwbtn left" id="hw-volup" data-tip="volup"><i></i></button>
         <button class="hwbtn left" id="hw-voldown" data-tip="voldown"><i></i></button>
         <button class="hwbtn right" id="hw-power" data-tip="powerBtn"><i></i></button>
-        <canvas id="video"></canvas>
-        <video id="mse" muted playsinline autoplay disablepictureinpicture hidden></video>
+        <div class="fit">
+          <canvas id="video"></canvas>
+          <video id="mse" muted playsinline autoplay disablepictureinpicture hidden></video>
+        </div>
         <canvas id="overlay"></canvas>
         <div class="ai-glow" id="ai-glow"><i class="halo"><i></i></i><i class="ring"></i></div>
         <div class="tag" id="hidden-tag" hidden></div>
@@ -647,7 +655,7 @@ const T = {
   noVideo: ["The screen is unavailable: %s", "画面不可用：%s"],
   waitingFrame: ["Waiting for the screen…", "正在等待画面…"],
   relay: ["Relay", "中继"], direct: ["Direct", "直连"], offline: ["Offline", "未连接"],
-  srcCapture: ["Screenshots", "截图"], srcBroadcast: ["Screen recording", "系统录屏"],
+  srcCapture: ["Screenshots", "截图"], srcBroadcast: ["Screen recording", "系统录屏"], srcDevice: ["Device stream", "设备画面"],
   home: ["Home", "主屏幕"], app: ["Open app", "打开 App"], keyboard: ["Type", "键盘输入"], wire: ["Outlines", "元素轮廓"],
   tree: ["View tree", "视图树"], full: ["Full screen", "全屏"],
   settings: ["Screen settings", "画面设置"], record: ["Record", "录制操作"], refresh: ["Refresh", "刷新"], close: ["Close", "关闭"],
@@ -986,6 +994,7 @@ async function pair() {
 
 // ───────────────────────────── screen ─────────────────────────────
 const screenEl = $("screen"), videoCanvas = $("video"), mse = $("mse"), overlay = $("overlay");
+const fitEl = screenEl.querySelector(".fit");
 const octx = overlay.getContext("2d");
 let points = { w: 0, h: 0 };               // tap space of the current frame
 let decoded = 0, shownAt = 0;
@@ -1417,9 +1426,16 @@ async function readStream(reader, gen) {
 async function onConfig(cfg) {
   note("config", cfg.codec + " " + cfg.width + "x" + cfg.height);
   lastConfig = cfg;
+  // The picture may be padded past the screen (the device's own stream is
+  // 16-pixel aligned): crop it to crop_width/height so points map 1:1.
+  const cw = cfg.crop_width || cfg.width, ch = cfg.crop_height || cfg.height;
   if (cfg.point_width) points = { w: cfg.point_width, h: cfg.point_height };
   codecName = /^(hvc1|hev1)/.test(cfg.codec || "") ? "H.265" : "H.264";
-  screenEl.style.setProperty("--ar", cfg.width / cfg.height);
+  screenEl.style.setProperty("--ar", cw / ch);
+  if (fitEl) {
+    fitEl.style.setProperty("--vw", (cfg.width / cw * 100).toFixed(3) + "%");
+    fitEl.style.setProperty("--vh", (cfg.height / ch * 100).toFixed(3) + "%");
+  }
   screenEl.classList.toggle("landscape", cfg.width > cfg.height);
   if (!player) player = CodecPlayer.ok() ? new CodecPlayer() : MsePlayer.ok() ? new MsePlayer() : null;
   if (!player) throw new Error("this browser can't play the stream");
@@ -2996,7 +3012,8 @@ function renderSub() {
   if (linkUp) { const name = channelName(); if (name) parts.push(name); }
   // How the phone takes its screen: screenshots, or the system's screen
   // recording while one runs (docs/remote-control.md, "System broadcast").
-  if (linkUp && state.source) parts.push(t(state.source === "broadcast" ? "srcBroadcast" : "srcCapture"));
+  if (linkUp && state.source) parts.push(t(state.source === "broadcast" ? "srcBroadcast"
+    : state.source === "device" ? "srcDevice" : "srcCapture"));
   if (linkUp && shownAt) parts.push(codecName, fps + " fps", Math.round(lastRTT) + " ms");
   $("sub").textContent = parts.join(" · ");
   const why = channelName() === "XCTest" && channel.info && channel.info.reason;

@@ -76,9 +76,19 @@ iPhone 17（iOS 27.3）局域网 RPC 端到端耗时，客户端实测（含一�
 
 **新发现：触摸事件必须带位移采样。** 同一点的 down → up（哪怕中间保持 50 ms）在 SwiftUI 控件上不触发，加一个 1 pt 的 `.position` 采样就落地；0.6 pt 的微位移 drag 同样有效。这也解释了 idevice-tools 的 `hid tap` 无效而 `hid swipe` 有效——前者零位移，后者有轨迹。Long press 无需位移。
 
-## 4. 待办
+## 4. Phase 2 落地（画面通道，2026-11-08）
+
+- FFI（同一个 0003 补丁）：`display_gate_read_rsd` 读视频 socket 并做 HEVC RTP 重组；`display_gate_parameter_sets_rsd` 给出 VPS/SPS/PPS；`display_gate_request_keyframe_rsd` 发 RTCP PLI；`display_gate_video_source_port_rsd` 给设备 RTP 源端口。
+- 手机侧：`CoreDeviceInput` 在 gate 打开时起读帧线程，按 AUD 切 access unit，去掉 AUD/参数集后转成 AVCC；`ScreenStream` 用 `CMVideoFormatDescriptionCreateFromHEVCParameterSets` 生成 hvcC，把原生 HEVC 直接喂给 HEVC lane（不再截屏、不再编码）。画面来自设备流时页面状态行显示「设备画面」。
+- 浏览器：设备流按 16 像素对齐补边（1216×2656，内容是 1206×2622），config 增加 `crop_width/crop_height`，页面按比例放大后裁掉补边，触点坐标仍按 402×874 映射。
+- 实测（iPhone 17 iOS 27.3，局域网）：60 fps、端到端 21–26 ms；首看与后加入的观看者都能出画面；网页点按齿轮精确命中。
+- **关键发现**：设备的 `KeyFrameInterval` 是 0（整段流只有开头一个 IDR），后加入的观看者必须靠 RTCP PLI 要关键帧；PLI 发到设备的 **RTP 源端口本身**（不是 +1），且首次 PLI 可能被忽略，需要每秒重试。
+- 边界：原生流只服务 HEVC lane（H.264 观看者仍走截图）；画质档位/码率对原生流不生效；系统录屏推流开启时优先用广播扩展。
+
+## 5. 待办
 
 - [x] Phase 1：0003 FFI 补丁 + RPC 后端开关 + 真机延迟对比
+- [x] Phase 2：display 流接浏览器（60 fps，裁边，PLI 兜底）
 - [ ] 无线路径：宿主侧 RP 隧道打通（当前手机侧已通，RPC 走局域网/中继）
-- [ ] Phase 2：display 流接浏览器（WebCodecs；Safari HEVC 原生，Chrome 待确认协商是否支持 H264）
+- [ ] Phase 3（可选）：Apple VNC 端点——尚无具体定义，待明确目标
 - [ ] digitizer 坐标修复上游 PR

@@ -103,9 +103,9 @@ len u32 (big-endian, covers type + payload) | type u8 | payload
 | Type | Name | Payload |
 |---|---|---|
 | 0 | `HELLO` | JSON, always in the clear: `{"v": 1, "enc": "none" \| "aes-256-gcm", "salt": "<hex>", "viewer": "<id>"}` |
-| 1 | `CONFIG` | JSON: `{"codec": "avc1.64002a" \| "hvc1.1.6.L120.B0", "width", "height", "point_width", "point_height", "description": "<base64 avcC or hvcC>"}` |
+| 1 | `CONFIG` | JSON: `{"codec": "avc1.64002a" \| "hvc1.1.6.L120.B0", "width", "height", "point_width", "point_height", "crop_width", "crop_height", "description": "<base64 avcC or hvcC>"}`; `crop_*` is present only when the picture is padded past the screen |
 | 2 | `FRAME` | `flags u8` (bit 0: keyframe) `| ts u64` (microseconds) `| access unit` (length-prefixed NAL units) |
-| 3 | `STATE` | JSON: `{"paused", "people": [{"tok", "name", "kind", "watching", "operating", "since", "actions"}], "hidden", "lan": ["<ip:port>"]}`, first after `HELLO` and again whenever it changes (see [Control](#control)); `lan` lists where the phone answers on the LAN, when it does (see [Direct on the LAN](#direct-on-the-lan)) |
+| 3 | `STATE` | JSON: `{"paused", "people": [{"tok", "name", "kind", "watching", "operating", "since", "actions"}], "hidden", "source": "capture" \| "device" \| "broadcast", "lan": ["<ip:port>"]}`, first after `HELLO` and again whenever it changes (see [Control](#control)); `lan` lists where the phone answers on the LAN, when it does (see [Direct on the LAN](#direct-on-the-lan)) |
 | 4 | `ACTION` | JSON: someone's action as it happens, for the page to draw (see [Actions on screen](#actions-on-screen)) |
 
 With `enc=1` the runner derives `key = HMAC-SHA256(K, "loopctrl-stream-v1" || salt)`
@@ -126,6 +126,19 @@ second, it is looked at 10 times a second instead, and at the full rate again
 as soon as it changes or an action lands: each capture is a full screenshot,
 and sixty a second of a still screen only warm the phone, which then captures
 slower (seen: 200 ms a capture instead of 50).
+
+When LoopCtrl holds an on-device pairing record, the picture can come from the
+phone's own displayservice instead (the CoreDevice path, see
+[coredevice-control-research.md](coredevice-control-research.md)): the device's
+HEVC stream arrives already encoded at 60 fps and the runner passes it to HEVC
+viewers as-is — no screenshots, no encoder (`"source": "device"` in `STATE`).
+The picture is padded to a 16-pixel multiple (1216×2656 for a 402×874 pt
+screen), so `CONFIG` carries `crop_width`/`crop_height` and the page scales the
+video past the screen box and clips it; taps keep mapping to the real
+402×874 point space. The device makes a keyframe only when asked
+(`KeyFrameInterval` is 0), so a viewer that joins late, or drops a frame, gets
+one through an RTCP PLI sent to the stream's RTP source port. H.264 viewers stay
+on the screenshot path, and a running system broadcast wins over both.
 
 `CONFIG` comes first and again whenever the encoder restarts (rotation,
 quality or codec change, or a restart after a failure). A new client starts at
