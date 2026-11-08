@@ -1717,6 +1717,8 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         // The device's own display stream, when the CoreDevice path is up:
         // HEVC frames straight from the phone, no screenshots.
         CoreDeviceInput.onDebug = { ScreenStream.shared.log($0) }
+        CoreDeviceInput.onDisplayStopped = { ScreenStream.shared.displayStopped() }
+        CoreDeviceInput.onSessionRecovered = { ScreenStream.shared.upgradeLanes() }
         CoreDeviceInput.onDisplayConfig = { ScreenStream.shared.nativeConfig($0) }
         CoreDeviceInput.onDisplayFrame = { data, keyframe, micros in
             ScreenStream.shared.nativeFrame(data, keyframe: keyframe, micros: micros)

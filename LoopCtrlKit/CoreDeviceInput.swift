@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import os
 import QuartzCore
 
@@ -40,6 +41,9 @@ final class CoreDeviceInput {
     /// How long to shun the whole path after a failure, so a dead tunnel or a
     /// revoked record doesn't cost a round-trip on every action.
     private static let cooldown: TimeInterval = 60
+    /// After this long without a session, a network change no longer dials
+    /// one on its own — only an actual use does.
+    private static let recentUse: TimeInterval = 600
 
     private let queue = DispatchQueue(label: "loopctrl.coredevice-input", qos: .userInteractive)
 
@@ -52,6 +56,12 @@ final class CoreDeviceInput {
     private var gateWorkItem: DispatchWorkItem?
     /// Why the last attempt failed, so status surfaces can say it.
     private var lastFailure: String?
+    /// Latest interface situation, from the path monitor: drives the
+    /// cellular-loopback hint.
+    private var lastPath: NWPath?
+    /// When a session last came up or a live one tore down: gates the
+    /// path-change auto-dial to paths actually in use.
+    private var lastSessionActivity = Date.distantPast
     /// Somebody is watching: keep the gate open past the idle timer.
     private var displayWanted = false
     private var readerThread: Thread?
@@ -60,7 +70,36 @@ final class CoreDeviceInput {
     private var readerStop = false
     private var sentConfig = false
 
-    private init() {}
+    private init() {
+        // Interface changes clear a failure cooldown: the LocalDevVPN loopback
+        // only becomes dialable while the user walks through a "turn cellular
+        // data off, wait for the pairing, turn it back on" dance (WrapPin's
+        // documented cellular sequence), and every step fires a path change.
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            self.queue.async {
+                self.lastPath = path
+                guard self.hid == nil else { return }
+                // The network just moved under us: a cooling-down path gets
+                // re-probed on the next use instead of shunned for a minute.
+                if self.cooldownUntil > Date() {
+                    self.cooldownUntil = .distantPast
+                    Self.onDebug?("network path changed — cooldown cleared, tunnel probe on next use")
+                }
+                // The dance window: the loopback only answers while cellular
+                // data is off, and with cellular off the relay is down too —
+                // no viewer is attached to trigger the probe. If the path was
+                // in use recently, dial here so the session already exists
+                // when the viewer rejoins.
+                guard Date().timeIntervalSince(self.lastSessionActivity) < Self.recentUse else { return }
+                _ = self.ensureSession()
+            }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "loopctrl.coredevice-path"))
+    }
+
+    /// Watch interface changes for the lifetime of the singleton.
+    private let pathMonitor = NWPathMonitor()
 
     // MARK: - Entry points (called from the runner's dispatch thread)
 
@@ -143,6 +182,12 @@ final class CoreDeviceInput {
     /// Diagnostics for the runner's log (the app's own os_log doesn't reach
     /// the RPC logs view).
     static var onDebug: ((String) -> Void)?
+    /// The display stream stopped (gate closed, read error): viewers fed by
+    /// it must fall back to screenshots instead of waiting for frames.
+    static var onDisplayStopped: (() -> Void)?
+    /// A session just came up after being down: lanes that fell back to
+    /// screenshots can go native again.
+    static var onSessionRecovered: (() -> Void)?
 
     /// Keep the display stream open while somebody is watching. It shares the
     /// HID gate's media stream, so input events stay authenticated too.
@@ -274,9 +319,13 @@ final class CoreDeviceInput {
             return false
         }
         // The tunnel is down after every reboot; don't dial a dead address.
-        guard Self.tunnelReachable() else {
-            Self.log.info("CoreDeviceInput: tunnel \(Self.tunnelAddress, privacy: .public):\(Self.tunnelPort) unreachable — staying on XCTest")
-            lastFailure = "tunnel unreachable"
+        let probe = Self.tunnelProbe()
+        guard let host = probe.host else {
+            Self.log.info("CoreDeviceInput: tunnel \(probe.reason, privacy: .public) — staying on XCTest")
+            lastFailure = "tunnel: " + probe.reason
+            if let hint = cellularLoopbackHint(probe.reason) {
+                Self.onDebug?(hint)
+            }
             cooldownUntil = Date().addingTimeInterval(Self.cooldown)
             return false
         }
@@ -292,7 +341,7 @@ final class CoreDeviceInput {
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = Self.tunnelPort.bigEndian
-        guard Self.tunnelAddress.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else {
+        guard host.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else {
             lastFailure = "bad tunnel address"
             cooldownUntil = Date().addingTimeInterval(Self.cooldown)
             return false
@@ -300,6 +349,7 @@ final class CoreDeviceInput {
 
         var newAdapter: OpaquePointer?
         var newHandshake: OpaquePointer?
+        Self.onDebug?("tunnel create → \(host)")
         let connectErr = withUnsafePointer(to: &addr) { ptr -> UnsafeMutablePointer<IdeviceFfiError>? in
             ptr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { sa in
                 tunnel_create_rppairing(sa, idevice_socklen_t(MemoryLayout<sockaddr_in>.size),
@@ -327,7 +377,10 @@ final class CoreDeviceInput {
         }
         hid = newHid
         lastFailure = nil
+        lastSessionActivity = Date()
+        Self.onDebug?("coredevice session up via \(host)")
         Self.log.info("CoreDeviceInput: session up (tunnel → RSD → indigo)")
+        Self.onSessionRecovered?()
         return true
     }
 
@@ -369,6 +422,7 @@ final class CoreDeviceInput {
         if let err = display_gate_stop_rsd(gate) {
             Self.log.info("CoreDeviceInput: gate stop: \(self.errorMessage(err))")
         }
+        Self.onDisplayStopped?()
     }
 
     // MARK: - Display reader
@@ -418,6 +472,7 @@ final class CoreDeviceInput {
                 let message = errorMessage(error)
                 Self.log.info("CoreDeviceInput: display read failed: \(message)")
                 Self.onDebug?("display read failed: \(message)")
+                Self.onDisplayStopped?()
                 break
             }
             guard let data, length > 0 else { continue }
@@ -500,6 +555,7 @@ final class CoreDeviceInput {
     }
 
     private func teardownAll(cooldown: Bool) {
+        if hid != nil { lastSessionActivity = Date() }
         closeGate()
         if let hid { hid_indigo_free(hid) }
         hid = nil
@@ -526,27 +582,99 @@ final class CoreDeviceInput {
         return base.appendingPathComponent("Pairing/pairingFile.plist").path
     }
 
-    /// A TCP connect is the probe; LocalDevVPN answers or it doesn't.
-    private static func tunnelReachable() -> Bool {
+    /// Cellular + VPN is the one place the 10.7.0.1 loopback doesn't answer
+    /// (errno 61 on the dial). WrapPin documents the workaround: turn cellular
+    /// data off so only the tunnel route remains, let the pairing form, then
+    /// re-enable — established flows keep their pinned route. Guided once per
+    /// failure, and only for the known signature so a Tailscale-only path or a
+    /// dead VPN doesn't advise the dance pointlessly.
+    private func cellularLoopbackHint(_ probeReason: String) -> String? {
+        guard probeReason.contains("errno 61"),
+              let path = lastPath,
+              path.usesInterfaceType(.cellular),
+              !path.usesInterfaceType(.wifi),
+              path.usesInterfaceType(.other) else { return nil }
+        return "cellular blocks the LocalDevVPN loopback — turn cellular data off, "
+             + "wait for the tunnel to answer, then turn it back on"
+    }
+
+    /// Where this device's `remoted` answers, or the reasons it didn't.
+    ///
+    /// 10.7.0.1 is the documented LocalDevVPN/Shadowrocket loopback. 127.0.0.1
+    /// is tried too: if `remoted` is bound on the device's own loopback, the
+    /// whole path needs no VPN at all (and Tailscale can keep the VPN slot).
+    /// A bare TCP connect is not enough either: a proxy's tunnel completes the
+    /// handshake for any address it captures, whether or not the device is
+    /// behind it, so the probe sends an RPPairing frame and wants the magic.
+    private static func tunnelProbe() -> (host: String?, reason: String) {
+        var reasons: [String] = []
+        for host in [tunnelAddress, "127.0.0.1"] {
+            let result = probeTunnel(host: host)
+            Self.onDebug?("tunnel probe \(host):\(tunnelPort) → \(result.ok ? "answering" : result.reason)")
+            if result.ok { return (host, "ok") }
+            reasons.append("\(host): \(result.reason)")
+        }
+        return (nil, reasons.joined(separator: "; "))
+    }
+
+    private static func probeTunnel(host: String) -> (ok: Bool, reason: String) {
         var addr = sockaddr_in()
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = tunnelPort.bigEndian
-        guard tunnelAddress.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else {
-            return false
+        guard host.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else {
+            return (false, "bad address")
         }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { return false }
+        guard fd >= 0 else { return (false, "no socket") }
         defer { close(fd) }
-        // 700 ms: the tunnel answers immediately when it's up.
-        var tv = timeval(tv_sec: 0, tv_usec: 700_000)
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        // A listener whose accept queue is full drops the SYN, and a blocking
+        // connect() waits out the kernel's retries (~75 s): bound it by hand.
+        let flags = fcntl(fd, F_GETFL, 0)
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK)
         let result = withUnsafePointer(to: &addr) { ptr -> Int32 in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
                 connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        return result == 0
+        if result != 0, errno == EINPROGRESS {
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            guard poll(&pfd, 1, 1000) > 0 else {
+                fcntl(fd, F_SETFL, flags)
+                return (false, "connect timed out")
+            }
+            var soError: Int32 = 0
+            var soLen = socklen_t(MemoryLayout<Int32>.size)
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen)
+            guard soError == 0 else {
+                fcntl(fd, F_SETFL, flags)
+                return (false, "connect failed (errno \(soError))")
+            }
+        } else if result != 0 {
+            let code = errno
+            fcntl(fd, F_SETFL, flags)
+            return (false, "connect failed (errno \(code))")
+        }
+        fcntl(fd, F_SETFL, flags)
+        var tv = timeval(tv_sec: 2, tv_usec: 500_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        let magic = Data("RPPairing".utf8)
+        let json = #"{"message":{"plain":{"_0":{"request":{"_0":{"handshake":{"_0":{"hostOptions":{"attemptPairVerify":true},"wireProtocolVersion":19}}}}}}},"originatedBy":"host","sequenceNumber":0}"#
+        let body = Data(json.utf8)
+        var frame = magic
+        frame.append(UInt8(body.count >> 8))
+        frame.append(UInt8(body.count & 0xff))
+        frame.append(body)
+        frame.withUnsafeBytes { _ = send(fd, $0.baseAddress, $0.count, 0) }
+
+        var reply = [UInt8](repeating: 0, count: 4096)
+        let count = recv(fd, &reply, reply.count, 0)
+        guard count > 0 else { return (false, "no RPPairing reply") }
+        guard Data(reply.prefix(count)).prefix(magic.count) == magic else {
+            return (false, "answered, but not RPPairing")
+        }
+        return (true, "ok")
     }
 }
 
@@ -569,6 +697,12 @@ final class CoreDeviceInput {
     /// Diagnostics for the runner's log (the app's own os_log doesn't reach
     /// the RPC logs view).
     static var onDebug: ((String) -> Void)?
+    /// The display stream stopped (gate closed, read error): viewers fed by
+    /// it must fall back to screenshots instead of waiting for frames.
+    static var onDisplayStopped: (() -> Void)?
+    /// A session just came up after being down: lanes that fell back to
+    /// screenshots can go native again.
+    static var onSessionRecovered: (() -> Void)?
 
     func startDisplay() -> Bool { false }
     func stopDisplay() {}

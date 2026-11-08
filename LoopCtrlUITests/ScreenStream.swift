@@ -604,6 +604,48 @@ final class ScreenStream {
         }
     }
 
+    /// The device's display stream stopped: native lanes go back to the
+    /// screenshot encoders, so a viewer that was mid-stream keeps a picture.
+    func displayStopped() {
+        queue.async {
+            var changed = false
+            for lane in self.lanes where lane.native {
+                lane.native = false
+                lane.forceKeyframe = true
+                lane.lastJPEG = nil
+                changed = true
+            }
+            guard changed else { return }
+            self.log("device display stopped: falling back to screenshots")
+            self.sendStateToViewers()
+            self.startCaptureIfNeeded()
+            self.wake.signal()
+        }
+    }
+
+    /// The CoreDevice path came back: lanes that fell back to screenshots go
+    /// native again — displayStopped()'s mirror. Viewers already attached get
+    /// the device's hvcC through lane.nativeConfig, and the capture workers
+    /// leave on their own once every lane is native.
+    func upgradeLanes() {
+        queue.async {
+            guard self.broadcast == nil else { return }
+            var changed = false
+            for lane in self.lanes where !lane.native && lane.codec == .hevc {
+                guard CoreDeviceInput.shared.startDisplay() else { break }
+                lane.native = true
+                lane.forceKeyframe = false
+                if let config = self.nativeConfigCache { lane.nativeConfig(config) }
+                changed = true
+            }
+            guard changed else { return }
+            CoreDeviceInput.shared.requestKeyframe()
+            self.log("coredevice path recovered: lanes back on the device display stream")
+            self.sendStateToViewers()
+            self.wake.signal()
+        }
+    }
+
     private func applyNativeConfig(_ annexB: Data) {
         guard broadcast == nil, let format = Self.hevcFormat(annexB) else { return }
         let dims = CMVideoFormatDescriptionGetDimensions(format)
