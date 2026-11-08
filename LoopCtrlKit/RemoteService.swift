@@ -199,8 +199,10 @@ struct RemoteConnectionMachine: Equatable {
             phase = .connecting
         case (.enrolling, .established), (.connecting, .established):
             phase = .connected(since: now)
-        case (.failed(.serverUnreachable), .established):
-            // The channel kept trying after giving the card up, and got through.
+        case (.failed, .established):
+            // The channel kept trying after giving the card up — server
+            // unreachable, or a TLS failure while the proxy path settled —
+            // and got through.
             reconnects.append(now)
             reconnects.removeAll { now.timeIntervalSince($0) >= Self.reconnectWindow }
             phase = .connected(since: now)

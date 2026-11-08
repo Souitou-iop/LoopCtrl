@@ -25,6 +25,9 @@ final class RelayChannel {
     private var activeOperator: String?
     private var lastActivity = Date.distantPast
     private static let operatorIdle: TimeInterval = 120
+    /// The TLS failure has been surfaced to the card once this streak; the
+    /// retries after it continue quietly.
+    private var tlsSurfaced = false
 
     /// The network path: bumped on every change, with the interface in use.
     /// A retry waiting out its backoff goes at once on a change, and a tunnel
@@ -64,7 +67,7 @@ final class RelayChannel {
                 try await runTunnel(token: token, rtt: rtt)
             } catch is CancellationError {
                 return
-            } catch let error as RemoteServiceError where [.pinMismatch, .tlsFailure, .disconnectedByServer].contains(error) {
+            } catch let error as RemoteServiceError where [.pinMismatch, .disconnectedByServer].contains(error) {
                 emit(.failed(error))
                 return
             } catch is TokenLapsed {
@@ -76,6 +79,15 @@ final class RelayChannel {
                     established = false
                     failures = 0
                     emit(.lost)
+                }
+                // Certificate validation can fail for a while — seen right
+                // after the underlying network changes and once in steady
+                // state. Surface the reason once, then ride the same retry
+                // machine as any other drop: backoff, and a path change
+                // retries at once.
+                if let error = error as? RemoteServiceError, error == .tlsFailure, !tlsSurfaced {
+                    tlsSurfaced = true
+                    emit(.failed(.tlsFailure))
                 }
                 failures += 1
                 // Five tries with backoff, then 无法连接服务器 (the store's
@@ -156,6 +168,7 @@ final class RelayChannel {
         } else {
             established = true
             failures = 0
+            tlsSurfaced = false
             emit(.established(latencyMS: rtt))
         }
 

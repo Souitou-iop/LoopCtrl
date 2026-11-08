@@ -356,8 +356,9 @@ final class RemoteServiceStore: ObservableObject {
             update(id, .fail(error))
             append(id, .error, RemoteServiceText.error(error))
             // Out of reach is passing: the channel keeps trying, and the phone
-            // should do so again after a restart. Anything else is for good.
-            if error != .serverUnreachable { setAutoConnect(id, false) }
+            // should do so again after a restart. A TLS failure rides the same
+            // retry machine now. Anything else is for good.
+            if error != .serverUnreachable, error != .tlsFailure { setAutoConnect(id, false) }
         }
     }
 
