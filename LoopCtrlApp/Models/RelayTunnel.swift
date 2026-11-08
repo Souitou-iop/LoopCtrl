@@ -50,6 +50,7 @@ final class RelayChannel {
     }
 
     func run() async {
+        RelayLog.log("relay channel starting")
         let ticker = Task { await self.tick() }
         defer { ticker.cancel() }
         pathMonitor.pathUpdateHandler = { [weak self] path in
@@ -299,7 +300,9 @@ private final class TunnelMux {
                 send(TunnelFrame(.reset, stream: id, payload: Data("bad request".utf8)))
                 return
             }
-            let stream = LocalStream(id: id, path: String(open.path.prefix { $0 != "?" }), mux: self)
+            let path = String(open.path.prefix { $0 != "?" })
+            RelayLog.log("mux open stream \(id) → \(path)")
+            let stream = LocalStream(id: id, path: path, mux: self)
             streams[id] = stream
             stream.start(head: head, port: nwPort)
         case .data:
@@ -348,6 +351,10 @@ private final class LocalStream {
     private var credit = TunnelFrame.initialWindow
     private var receiving = false
     private var done = false
+    private var sentBytes = 0
+    private var lastMLog = 0
+    private var creditLogged = false
+    private static func log(_ message: String) { RelayLog.log(message) }
     /// /pair and /rpc bodies, for operator presence; small by nature.
     private(set) var requestCapture = Data()
     private(set) var replyCapture = Data()
@@ -389,13 +396,26 @@ private final class LocalStream {
     }
 
     private func pump() {
-        guard let connection, !done, !receiving, credit > 0 else { return }
+        guard let connection, !done, !receiving, credit > 0 else {
+            if credit <= 0, !done, !creditLogged {
+                creditLogged = true
+                Self.log("mux stream \(id): credit exhausted at \(sentBytes)B — awaiting window")
+            }
+            return
+        }
         receiving = true
         connection.receive(minimumIncompleteLength: 1, maximumLength: min(credit, TunnelFrame.maxData)) { [weak self] data, _, complete, error in
             guard let self, !self.done else { return }
             self.receiving = false
             if let data, !data.isEmpty {
                 self.credit -= data.count
+                self.sentBytes += data.count
+                if self.sentBytes == data.count {
+                    Self.log("mux stream \(self.id): first chunk \(data.count)B (\(self.path))")
+                } else if self.sentBytes / 1_000_000 > self.lastMLog {
+                    self.lastMLog = self.sentBytes / 1_000_000
+                    Self.log("mux stream \(self.id): \(self.lastMLog)MB sent, credit \(self.credit)B")
+                }
                 if self.captures, self.replyCapture.count < Self.captureLimit { self.replyCapture.append(data) }
                 self.mux?.send(TunnelFrame(.data, stream: self.id, payload: data))
             }

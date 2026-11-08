@@ -425,6 +425,19 @@ final class CoreDeviceInput {
         Self.onDisplayStopped?()
     }
 
+    /// The media stream went silent while someone watched: the gate's
+    /// displayservice stream is dead even though the session and input still
+    /// answer. Close it — onDisplayStopped moves viewers to screenshots —
+    /// and start a fresh one; its first frames prove the stream before
+    /// ScreenStream flips the lanes native again.
+    func recycleGate() {
+        queue.sync {
+            guard gate != nil else { return }
+            closeGate()
+            _ = ensureGate()
+        }
+    }
+
     // MARK: - Display reader
 
     /// Read the gate's video socket on its own thread until stopped. The HID
@@ -707,6 +720,7 @@ final class CoreDeviceInput {
     func startDisplay() -> Bool { false }
     func stopDisplay() {}
     func requestKeyframe() {}
+    func recycleGate() {}
     func tap(x: Double, y: Double, width: Double, height: Double) -> Bool { false }
     func drag(fromX: Double, fromY: Double, toX: Double, toY: Double,
               width: Double, height: Double, duration: Double) -> Bool { false }

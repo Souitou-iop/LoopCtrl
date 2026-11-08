@@ -105,6 +105,19 @@ final class ScreenStream {
     private var lastHeartbeat: CFTimeInterval = 0
     /// The last keyframe asked of the device's own stream (RTCP PLI).
     private var nativeKeyAt: CFTimeInterval = 0
+    /// The last frame the device's own stream produced (0 = none yet). A
+    /// native lane with watchers and no frames for `nativeStall` means the
+    /// stream died — LoopCtrl sends no RTCP feedback, and the device's
+    /// encoder suspends a stream left without it.
+    private var nativeFrameAt: CFTimeInterval = 0
+    private var lastRecycleAt: CFTimeInterval = 0
+    /// Silence from the device stream, with someone watching, that counts as
+    /// a dead stream (the PLI keepalive makes even a static screen produce
+    /// an IDR every couple of seconds, so silence is never legitimate).
+    static let nativeStall: CFTimeInterval = 10
+    /// Minimum spacing between gate recycles, so a device that can't revive
+    /// doesn't get hammered.
+    static let recycleDebounce: CFTimeInterval = 30
     /// The device stream's decoder configuration, replayed to lanes that
     /// join after it was first read.
     private var nativeConfigCache: [String: Any]?
@@ -172,6 +185,7 @@ final class ScreenStream {
                       CoreDeviceInput.shared.startDisplay() {
                 lane.native = true
                 lane.forceKeyframe = false
+                self.nativeFrameAt = CACurrentMediaTime()
                 if let config = self.nativeConfigCache { lane.nativeConfig(config) }
             }
             lane.viewers.append(viewer)
@@ -321,13 +335,33 @@ final class ScreenStream {
                 self.log("a viewer took nothing for \(Int(Viewer.stuckAfter)) s: closing its stream")
                 viewer.close()
             }
-            // A native viewer with nothing on screen waits for a keyframe;
-            // the device makes one only when asked, so ask again every second.
+            // The device's encoder suspends a stream that gets no RTCP
+            // feedback, and LoopCtrl sends none of its own — the picture
+            // then freezes mid-watching even though input still works. A
+            // PLI is RTCP traffic and forces an IDR: keep asking every
+            // couple of seconds while anyone is on a native lane, waiting
+            // or not — even a static screen answers with a small IDR, so
+            // this doubles as the keepalive the stall detector below
+            // relies on.
             let now = CACurrentMediaTime()
-            if now - self.nativeKeyAt > 1,
-               self.lanes.contains(where: { $0.native && $0.viewers.contains(where: \.waitingForKeyframe) }) {
+            if now - self.nativeKeyAt > 2,
+               self.lanes.contains(where: { $0.native && !$0.viewers.isEmpty }) {
                 self.nativeKeyAt = now
                 CoreDeviceInput.shared.requestKeyframe()
+            }
+            // PLIs can't revive everything, though (a fresh gate's RTCP
+            // port is unknown until the first packet, and some suspensions
+            // answer nothing). Watchers with no frames for `nativeStall`
+            // are looking at a dead stream: recycle the gate — the flip to
+            // screenshots keeps the picture moving, and the fresh gate's
+            // first frames flip the lanes back (delivery is the proof).
+            if self.lanes.contains(where: { $0.native && !$0.viewers.isEmpty }),
+               self.nativeFrameAt == 0 || now - self.nativeFrameAt > Self.nativeStall,
+               now - self.lastRecycleAt > Self.recycleDebounce {
+                self.lastRecycleAt = now
+                self.nativeFrameAt = now
+                self.log("device stream silent with watchers — recycling the gate")
+                CoreDeviceInput.shared.recycleGate()
             }
         }
         timer.resume()
@@ -581,6 +615,18 @@ final class ScreenStream {
     func nativeFrame(_ unit: Data, keyframe: Bool, micros: UInt64) {
         queue.async {
             guard self.broadcast == nil else { return }
+            self.nativeFrameAt = CACurrentMediaTime()
+            // Lanes fell back to screenshots earlier (a stalled stream, a
+            // gate that closed): frames arriving now prove the stream is
+            // producing again — go native without waiting for a rejoin.
+            if !self.lanes.contains(where: \.native), self.nativeConfigCache != nil {
+                for lane in self.lanes where !lane.native && lane.codec == .hevc {
+                    lane.native = true
+                    lane.forceKeyframe = false
+                    if let config = self.nativeConfigCache { lane.nativeConfig(config) }
+                }
+                self.sendStateToViewers()
+            }
             if !self.loggedFirstNative {
                 self.loggedFirstNative = true
                 var nals: [String] = []
@@ -636,6 +682,7 @@ final class ScreenStream {
                 lane.native = true
                 lane.forceKeyframe = false
                 if let config = self.nativeConfigCache { lane.nativeConfig(config) }
+                self.nativeFrameAt = CACurrentMediaTime()
                 changed = true
             }
             guard changed else { return }
@@ -1325,6 +1372,8 @@ private final class Viewer {
     private var reportedAt: CFTimeInterval = 0
     private var deliveredBytes = 0
     private var dropped = 0
+    private var writtenBytes = 0
+    private var lastWriteLog = 0
     private var wasBehind = false
     private var reportSince = CACurrentMediaTime()
 
@@ -1475,11 +1524,19 @@ private final class Viewer {
     private func write(_ data: Data, counted: Bool = true) {
         guard !closed else { return }
         if counted { inFlightSince = CACurrentMediaTime() }
+        writtenBytes += data.count
+        if writtenBytes / 500_000 > lastWriteLog {
+            lastWriteLog = writtenBytes / 500_000
+            ScreenStream.shared.log("viewer \(id): \(lastWriteLog)×500KB written")
+        }
         connection.send(content: data, completion: .contentProcessed { [weak self] error in
             guard let self else { return }
             ScreenStream.shared.queueAsync {
                 if counted { self.inFlightSince = nil }
-                if error != nil { self.close() }
+                if error != nil {
+                    ScreenStream.shared.log("viewer \(self.id): send failed: \(error)")
+                    self.close()
+                }
             }
         })
     }

@@ -34,6 +34,10 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
     static let remoteNotificationID = "loopctrl.remote"
 
     static let logBuffer = LogBuffer(capacity: 1000)
+    /// Relay diagnostics enter the ring through LoopCtrlRelayLogHook.
+    static func appendRunnerLog(_ message: String) {
+        logBuffer.append(message)
+    }
     /// Longest one accessibility message to an app may take (see setAXTimeout).
     static let axTimeoutSeconds = 5.0
 

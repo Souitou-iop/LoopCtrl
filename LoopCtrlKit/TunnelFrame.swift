@@ -1,4 +1,18 @@
 import Foundation
+import os
+
+/// Diagnostics for the relay tunnel's exchange plumbing. These can't go
+/// through the runner's log ring: the relay tunnel is compiled into the app
+/// target while the ring lives in the runner — two separately compiled
+/// copies of every Kit type — and touching the runner's Swift classes from
+/// here aborts (crash report 2026-11-08-182327). os_log is process-wide and
+/// copy-proof; read it with idevicesyslog.
+public enum RelayLog {
+    private static let logger = Logger(subsystem: "top.ebato.loopctrl", category: "relay-tunnel")
+    public static func log(_ message: String) {
+        logger.log("\(message, privacy: .public)")
+    }
+}
 
 /// One message of the relay tunnel (docs/remote-control.md, "Tunnel protocol"):
 /// `type u8 | stream u32 (big-endian) | payload`.

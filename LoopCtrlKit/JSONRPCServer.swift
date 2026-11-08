@@ -1053,6 +1053,7 @@ class JSONRPCServer {
         let quality = ScreenStreamRequest.Quality(rawValue: params["quality"] ?? "") ?? .medium
         let codec = ScreenStreamRequest.Codec(rawValue: params["codec"] ?? "") ?? .h264
         let encrypt = params["enc"] == "1"
+        log("🛰 /stream handoff (enc \(encrypt ? 1 : 0), \(codec.rawValue), \(quality.rawValue))")
         handedOff.insert(ObjectIdentifier(connection))
         handoff(connection, ScreenStreamRequest(quality: quality, codec: codec, acks: params["ack"] == "1",
                                                 workers: params["workers"].flatMap { Int($0) },
