@@ -1,0 +1,13 @@
+# Run only the app workflow for a WIP branch. The full CI workflow also runs
+# the server and pair suites; this helper keeps the migration test focused.
+name: App test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    uses: ./.github/workflows/app.yml
