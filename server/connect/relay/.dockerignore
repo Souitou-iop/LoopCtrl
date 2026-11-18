@@ -3,3 +3,5 @@
 !go.sum
 !*.go
 *_test.go
+!LICENSE
+!THIRD_PARTY_NOTICES.md

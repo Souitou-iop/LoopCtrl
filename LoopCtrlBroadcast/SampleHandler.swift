@@ -1,5 +1,6 @@
 import CoreMedia
 import CoreVideo
+import Foundation
 import Network
 import QuartzCore
 import ReplayKit
@@ -75,8 +76,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private func watch() {
         guard !ended else { return }
         if let since = lostSince, CACurrentMediaTime() - since > Self.giveUpAfter {
-            return finish(Self.text(en: "Turn on the LoopCtrl service and System broadcast in LoopCtrl first.",
-                                    zh: "请先在 LoopCtrl 中开启服务和「系统录屏推流」。"))
+            return finish(Self.text(en: "Turn on the LoopCtrl service first.",
+                                    zh: "请先在 LoopCtrl 中开启服务。"))
         }
         queue.asyncAfter(deadline: .now() + 1) { self.watch() }
     }
@@ -93,10 +94,17 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
-        guard sampleBufferType == .video, let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let orientation = (CMGetAttachment(sampleBuffer, key: RPVideoSampleOrientationKey as CFString, attachmentModeOut: nil)
-            as? NSNumber).flatMap { CGImagePropertyOrientation(rawValue: $0.uint32Value) } ?? .up
-        queue.sync { self.handle(pixels, orientation: orientation) }
+        switch sampleBufferType {
+        case .video:
+            guard let pixels = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+            let orientation = (CMGetAttachment(sampleBuffer, key: RPVideoSampleOrientationKey as CFString, attachmentModeOut: nil)
+                as? NSNumber).flatMap { CGImagePropertyOrientation(rawValue: $0.uint32Value) } ?? .up
+            queue.sync { self.handle(pixels, orientation: orientation) }
+        case .audioMic, .audioApp:
+            break
+        @unknown default:
+            break
+        }
     }
 
     // MARK: - Runner
@@ -185,7 +193,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
             connected = true
             lostSince = nil
         case .stop:
-            finish(Self.text(en: "System broadcast was turned off in LoopCtrl.", zh: "已在 LoopCtrl 中关闭「系统录屏推流」。"))
+            finish(Self.text(en: "Screen broadcast was stopped from LoopCtrl.", zh: "已在 LoopCtrl 中停止系统录屏。"))
         default:
             break
         }

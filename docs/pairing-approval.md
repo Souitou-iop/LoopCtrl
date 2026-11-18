@@ -47,7 +47,6 @@ pairing succeeds:
 |---|---|
 | `Scripts/loopctrl_rpc.py` | `~/.loopctrl/pending_pair.json` (0600), per device record and client name |
 | `cli/loopctrl` | `~/.loopctrl/pending/<device record>` (0600) |
-| LoopCtrl app, two-IPA build | in memory |
 
 A third-party client that makes a fresh key per attempt still pairs normally;
 its retry just won't match a grant.
@@ -77,12 +76,9 @@ Both params, and the `pairing` field, are accepted only from **this device**: th
 `_peer_source` that the server sets after authentication (it overwrites any
 value the caller sent) must be `local`.
 
-- **All-in-one build.** The app calls `config` in-process through
-  `InProcessRunnerControl.rpc`. That is a `NotificationCenter.default`
-  notification, which another app can't post, and the observer sets the source
-  to `local` itself.
-- **Two-IPA build.** The app is a paired client of the runner and calls over
-  loopback (`127.0.0.1`), so its source is `local`.
+- The app calls `config` in-process through `InProcessRunnerControl.rpc`. That
+  is a `NotificationCenter.default` notification, which another app can't post,
+  and the observer sets the source to `local` itself.
 
 A client asking to pair has no key yet, so it can't reach `config` at all and
 can't approve itself. A client already paired over the network (LAN, nearby,

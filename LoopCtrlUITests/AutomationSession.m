@@ -1,6 +1,6 @@
 //
 //  AutomationSession.m
-//  Clears iOS's "Automation Running" overlay on Stop in the all-in-one build
+//  Clears iOS's "Automation Running" overlay on Stop in the app
 //  without ending the test, and takes automation back on Start.
 //
 //  What keeps the overlay up (testmanagerd and XCTestCore, Xcode 27 / iOS 27
@@ -54,6 +54,45 @@ static id sharedSession(void) {
     SEL sel = NSSelectorFromString(@"sharedSessionIfInitiated");
     if (!cls || ![cls respondsToSelector:sel]) return nil;
     return ((id (*)(id, SEL))objc_msgSend)(cls, sel);
+}
+
++ (BOOL)initializeUIAutomation:(NSString **)why {
+    NSAssert(NSThread.isMainThread, @"UI initialization requires the main thread");
+    Class cls = NSClassFromString(@"XCTestDriver");
+    SEL shared = NSSelectorFromString(@"sharedTestDriver");
+    SEL initialize = NSSelectorFromString(@"_preTestingInitializationForUIAutomation");
+    if (![cls respondsToSelector:shared]) {
+        setWhy(why, @"XCTestDriver is unavailable");
+        return NO;
+    }
+    id driver = ((id (*)(id, SEL))objc_msgSend)(cls, shared);
+    if (![driver respondsToSelector:initialize]) {
+        setWhy(why, @"XCTestDriver lacks UI initialization");
+        return NO;
+    }
+    Class foregroundGuard = NSClassFromString(@"LoopCtrlBootstrapForegroundGuard");
+    SEL arm = NSSelectorFromString(@"arm");
+    SEL disarm = NSSelectorFromString(@"disarm");
+    id configuration = [NSClassFromString(@"XCTestConfiguration") valueForKey:@"activeTestConfiguration"];
+    BOOL ok = NO;
+    @try {
+        [configuration setValue:@YES forKey:@"initializeForUITesting"];
+        if ([foregroundGuard respondsToSelector:arm]) {
+            ((void (*)(id, SEL))objc_msgSend)(foregroundGuard, arm);
+        }
+        // This method returns BOOL. XCTestDriver's outer bootstrap normally
+        // treats NO as fatal. Here cancellation simply returns to the app.
+        ok = ((BOOL (*)(id, SEL))objc_msgSend)(driver, initialize);
+        if (!ok) setWhy(why, @"UI automation authorization was cancelled or failed");
+    } @catch (NSException *exception) {
+        setWhy(why, exception.reason ?: exception.name);
+    } @finally {
+        if (!ok) [configuration setValue:@NO forKey:@"initializeForUITesting"];
+        if ([foregroundGuard respondsToSelector:disarm]) {
+            ((void (*)(id, SEL))objc_msgSend)(foregroundGuard, disarm);
+        }
+    }
+    return ok;
 }
 
 + (BOOL)releaseAutomation:(NSString **)why {
@@ -156,6 +195,10 @@ static id sharedSession(void) {
     }
 
     if (canTime) _XCTSetApplicationStateTimeout(previous);
+    if (!ok) {
+        [connection invalidate];
+        released = YES;
+    }
     return ok;
 }
 

@@ -3,9 +3,7 @@ import Foundation
 /// The automation server's TCP port, as chosen in the LoopCtrl app.
 ///
 /// Stored in UserDefaults under one key that the app and the runner both read.
-/// In the all-in-one build they are one process, so this is the same setting;
-/// in the two-IPA build the runner has its own container, so the app also
-/// passes the port on `loopctrl://start?port=…` and the runner stores it.
+/// They are one process, so this is the same setting.
 ///
 /// The default stays off 8200, which other XCUITest-based runners commonly use:
 /// two runners on one port collide, and the one still holding it keeps iOS's
@@ -30,8 +28,8 @@ enum ServerPort {
     }
 }
 
-/// The all-in-one build's direct line from the LoopCtrl screen to the runner
-/// in the same process. Notifications on `NotificationCenter.default` can't be
+/// The direct line from the LoopCtrl screen to the runner in the same process.
+/// Notifications on `NotificationCenter.default` can't be
 /// posted from another app, unlike `loopctrl://` URLs, so this is safe for
 /// settings that widen access; it also needs no pairing, which /rpc does.
 enum InProcessRunnerControl {
@@ -47,13 +45,19 @@ enum InProcessRunnerControl {
     /// "reply": (Data?, String?) -> Void — the JSON result, or an error message
     /// (`notRunningError` when no server is up).
     static let rpc = Notification.Name("LoopCtrlInProcessRPC")
-    static let rpcMethods: Set<String> = ["config", "logs"]
+    static let rpcMethods: Set<String> = ["config", "logs", "coredevice"]
     static let notRunningError = "not-running"
     /// The runner's own UserDefaults keys, which this process shares with it.
     static let remoteAccessKey = "allowRemoteAccess"
     static let nearbyKey = "nearbyDiscovery"
-    /// Whether the screen stream takes the system broadcast when one runs
-    /// (BroadcastWire). userInfo["on"]: Bool on `setBroadcast`.
-    static let broadcastKey = "systemBroadcast"
-    static let setBroadcast = Notification.Name("LoopCtrlInProcessSetBroadcast")
+    /// The runner asks the app (same process) to press its hidden system
+    /// broadcast picker: `system_broadcast {action:"start"}` from a remote
+    /// page or agent. The app must be in front for the sheet to show.
+    static let pressBroadcastPicker = Notification.Name("LoopCtrlInProcessPressBroadcastPicker")
+    /// The source the stream is actually using: "device" (CoreDevice display),
+    /// "capture" (screenshots) or "broadcast" (system recording). The app's
+    /// home card uses this instead of UIScreen.isCaptured, which is also true
+    /// for Device Hub and CoreDevice captures.
+    static let sourceKey = "systemBroadcastSource"
+    static let stateChanged = Notification.Name("LoopCtrlInProcessBroadcastStateChanged")
 }

@@ -124,6 +124,7 @@ final class ScreenStreamSealer {
         return message(.frame, payload)
     }
 
+
     func message(_ kind: Kind, _ payload: Data) -> Data? {
         guard let key else { return Self.frame(kind, payload) }
         var iv = Data(count: 4)

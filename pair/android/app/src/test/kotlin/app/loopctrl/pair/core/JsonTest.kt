@@ -8,8 +8,8 @@ import org.junit.Test
 /** The JSON shapes are pair-core's serde output (ui/src/lib/api.ts mirrors them too). */
 class JsonTest {
     private val failed = """
-        {"type":"device","device":{"udid":"00008150-000878A02699401C","order":2,"connected":true,
-        "info":{"udid":"00008150-000878A02699401C","name":"测试机","model":"iPhone 17","productType":"iPhone18,3","ios":"27.2"},
+        {"type":"device","device":{"udid":"00008150-0000000000000000","order":2,"connected":true,
+        "info":{"udid":"00008150-0000000000000000","name":"测试机","model":"iPhone 17","productType":"iPhone18,3","ios":"27.2"},
         "phase":"failed","error":{"code":"appNotFound","detail":"no LoopCtrl among user apps"},"failedAt":"findApp",
         "progress":0.6,"attention":true,"devModeWasOff":false,"recordKind":"remotePairing","rpVia":"lockdownService",
         "app":null,"writeVia":null,"locked":false,"phaseSince":1760000000000,"doneAt":null}}
@@ -19,7 +19,7 @@ class JsonTest {
     fun parsesAFailedDevice() {
         val e = assertIs<CoreEvent.Device>(Json.event(failed))
         val d = e.device
-        assertEquals("00008150-000878A02699401C", d.udid)
+        assertEquals("00008150-0000000000000000", d.udid)
         assertEquals(Phase.Failed, d.phase)
         assertEquals(Step.FindApp, d.failedAt)
         assertEquals(ErrorCode.AppNotFound, d.error?.code)

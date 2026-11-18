@@ -55,6 +55,16 @@ uses, so the two are interchangeable. They are stored per device
 is reachable over USB, the LAN and nearby without pairing again; keys an older
 client stored under an address are picked up and moved on first use.
 
+## What the CLI does not do
+
+It speaks plain HTTP to `host:port` and has no `run` batch or MCP mode. For an
+`https://` relay or Cloudflare Access address, a batch with `expect` checks, or an
+MCP server, use the [Python client](../Scripts/loopctrl_rpc.py). See the
+[Cloudflare Access setup](../server/connect/cloudflare/README.md#4-enrol-a-phone-and-drive-it)
+for the relay URL and service token variables.
+A batch also works from here: `sh loopctrl.sh call run_steps '{"steps":[…]}'` runs up to
+20 steps on the phone in one round trip.
+
 ## Nearby devices (macOS)
 
 On a Mac the same source builds natively and gains nearby discovery: reaching a

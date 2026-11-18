@@ -54,10 +54,10 @@ loopctrl://connect?v=1&server=<host[:port][/path]>&code=<code>&op=<keyID>[,<keyI
 | `code` | yes | One-time connection code (see below). Hyphens and spaces are ignored. |
 | `op` | no | Comma-separated operator key IDs: the full SHA-256 of each operator's X25519 public key, 64 lower-case hex characters. This is the key their client sends in `POST /pair`, hashed. The 8-hex fingerprint shown in prompts is only its prefix. It is too short to bind anything to and is rejected here. |
 | `pin` | no | SHA-256 of the relay certificate's SubjectPublicKeyInfo (DER), as 64 hex characters or base64/base64url (padding optional). When present, the app refuses a server that presents any other key, and accepts this one even when no CA vouches for it (a self-signed relay). |
+| `cf_id`, `cf_secret` | no | A Cloudflare Access service token (client ID and secret), for a relay published behind Cloudflare Access ([`server/connect/cloudflare/`](../server/connect/cloudflare/README.md)). Both or neither. The app sends them as `CF-Access-Client-Id` / `CF-Access-Client-Secret` on every request to the server, HTTP and the tunnel's WebSocket alike, and keeps them in the Keychain, never in its connection record. They are long-lived: a link that carries them is a credential, so hand it over privately and don't show it as a QR code in public. The *Enter Manually* form takes the same two values. |
 | `exp` | no | When the code stops working, in Unix seconds. An expired invite is refused before anything is sent. |
 
-`loopctrl-app://connect?…` is accepted too. That is the scheme of the
-two-IPA build, where `loopctrl://` belongs to the runner.
+`loopctrl-app://connect?…` is accepted too; the app also owns `loopctrl://`.
 
 A QR code holds the link as plain text.
 

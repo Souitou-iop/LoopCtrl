@@ -3,8 +3,8 @@
 NS_ASSUME_NONNULL_BEGIN
 
 /// Hands iOS's UI automation back while the test stays alive, and takes it
-/// again later. All-in-one build only (the test runs inside LoopCtrl and is
-/// parked on Stop instead of ending; see docs/runner-merge-spike.md).
+/// again later. The test runs inside LoopCtrl and is parked on Stop instead of
+/// ending; see docs/runner-merge-spike.md.
 ///
 /// The "Automation Running" overlay is testmanagerd's Automation Mode, which
 /// it reference-counts per test session and turns off when the last session's
@@ -12,6 +12,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// -[XCTDAutomationModeInterface disableAutomationModeForClient:]). XCTest has
 /// no "disable" call, but dropping that connection does the same thing.
 @interface AutomationSession : NSObject
+
+/// Run XCTest's UI initialization after its process bootstrap has completed.
+/// Returns NO on cancelled authorization, leaving the parked test available
+/// for another Start. Call on the main thread, as XCTest requires.
++ (BOOL)initializeUIAutomation:(NSString * _Nullable * _Nullable)why;
 
 /// Close the test's connection to testmanagerd. Automation Mode, and with it
 /// the overlay, goes away if no other test session holds it. Nothing that

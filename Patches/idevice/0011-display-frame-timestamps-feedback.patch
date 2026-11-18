@@ -1,0 +1,586 @@
+--- a/idevice/src/services/core_device/display_stream/hevc.rs
++++ b/idevice/src/services/core_device/display_stream/hevc.rs
+@@ -45,7 +45,7 @@
+ /// Reassembles HEVC NAL units from RTP payloads and emits an Annex-B stream.
+ #[derive(Debug, Default)]
+ pub struct HevcDepacketizer {
+-    reorder: std::collections::BTreeMap<u16, (u32, Vec<u8>)>,
++    reorder: std::collections::BTreeMap<u16, (u32, Vec<u8>, bool)>,
+     next_seq: Option<u16>,
+     last_ts: Option<u32>,
+ 
+@@ -58,6 +58,15 @@
+     params_emitted_since_irap: bool,
+ 
+     out: Vec<u8>,
++    frames: Option<FrameAssembly>,
++}
++
++#[derive(Debug, Default)]
++struct FrameAssembly {
++    bytes: Vec<u8>,
++    has_picture: bool,
++    damaged: bool,
++    completed: std::collections::VecDeque<(u32, Vec<u8>)>,
+ }
+ 
+ impl HevcDepacketizer {
+@@ -66,6 +75,19 @@
+     }
+ 
+     pub fn push(&mut self, seq: u16, timestamp: u32, payload: &[u8]) {
++        self.push_packet(seq, timestamp, payload, false);
++    }
++
++    /// Enable timestamped access units before the first packet is pushed.
++    pub fn enable_frames(&mut self) {
++        self.frames.get_or_insert_with(FrameAssembly::default);
++    }
++
++    pub fn take_frame(&mut self) -> Option<(u32, Vec<u8>)> {
++        self.frames.as_mut()?.completed.pop_front()
++    }
++
++    pub fn push_packet(&mut self, seq: u16, timestamp: u32, payload: &[u8], marker: bool) {
+         if self.next_seq.is_none() {
+             self.next_seq = Some(seq);
+         }
+@@ -78,7 +100,8 @@
+             return;
+         }
+ 
+-        self.reorder.insert(seq, (timestamp, payload.to_vec()));
++        self.reorder
++            .insert(seq, (timestamp, payload.to_vec(), marker));
+         self.drain_in_order();
+ 
+         // If we're stalled waiting on a lost packet, skip the gap.
+@@ -87,6 +110,9 @@
+         {
+             // A lost packet breaks any in-flight fragment.
+             self.reset_fu();
++            if let Some(frames) = &mut self.frames {
++                frames.damaged = true;
++            }
+             self.next_seq = Some(lowest);
+             self.drain_in_order();
+         }
+@@ -95,7 +121,7 @@
+     /// Process buffered packets while they are contiguous from the cursor.
+     fn drain_in_order(&mut self) {
+         while let Some(next) = self.next_seq {
+-            let Some((ts, payload)) = self.reorder.remove(&next) else {
++            let Some((ts, payload, marker)) = self.reorder.remove(&next) else {
+                 break;
+             };
+             // A timestamp change marks a new access unit (frame). Close the
+@@ -104,10 +130,14 @@
+             if let Some(prev) = self.last_ts
+                 && prev != ts
+             {
++                self.finish_frame(prev);
+                 self.write_annexb(&AUD_NAL);
+             }
+             self.last_ts = Some(ts);
+             self.process_payload(&payload);
++            if marker {
++                self.finish_frame(ts);
++            }
+             self.next_seq = Some(next.wrapping_add(1));
+         }
+     }
+@@ -241,8 +271,25 @@
+     }
+ 
+     fn write_annexb(&mut self, nal: &[u8]) {
+-        self.out.extend_from_slice(&ANNEXB_START_CODE);
+-        self.out.extend_from_slice(nal);
++        if let Some(frames) = &mut self.frames {
++            frames.bytes.extend_from_slice(&ANNEXB_START_CODE);
++            frames.bytes.extend_from_slice(nal);
++            frames.has_picture |= nal.first().is_some_and(|b| is_vcl(nal_type(*b)));
++        } else {
++            self.out.extend_from_slice(&ANNEXB_START_CODE);
++            self.out.extend_from_slice(nal);
++        }
++    }
++
++    fn finish_frame(&mut self, timestamp: u32) {
++        if let Some(frames) = &mut self.frames {
++            let bytes = std::mem::take(&mut frames.bytes);
++            if frames.has_picture && !frames.damaged && !self.fu_active {
++                frames.completed.push_back((timestamp, bytes));
++            }
++            frames.has_picture = false;
++            frames.damaged = false;
++        }
+     }
+ 
+     fn reset_fu(&mut self) {
+@@ -279,3 +326,50 @@
+     let diff = b.wrapping_sub(a);
+     diff != 0 && diff < 0x8000
+ }
++
++#[cfg(test)]
++mod frame_tests {
++    use super::HevcDepacketizer;
++
++    #[test]
++    fn marker_finishes_picture_without_waiting_for_another_frame() {
++        let mut dep = HevcDepacketizer::new();
++        dep.enable_frames();
++        dep.push_packet(1, 24000, &[0x02, 1, 0xaa], false);
++        assert!(dep.take_frame().is_none());
++        dep.push_packet(2, 24000, &[0x02, 1, 0xbb], true);
++        let (timestamp, frame) = dep.take_frame().unwrap();
++        assert_eq!(timestamp, 24000);
++        assert_eq!(
++            frame,
++            [0, 0, 0, 1, 0x02, 1, 0xaa, 0, 0, 0, 1, 0x02, 1, 0xbb]
++        );
++        dep.push_packet(3, 24400, &[0x02, 1, 0xcc], true);
++        assert_eq!(dep.take_frame().unwrap().0, 24400);
++        assert!(dep.take_frame().is_none());
++    }
++
++    #[test]
++    fn reordered_marker_waits_for_missing_slice() {
++        let mut dep = HevcDepacketizer::new();
++        dep.enable_frames();
++        dep.push_packet(10, 200, &[0x02, 1, 10], false);
++        dep.push_packet(12, 200, &[0x02, 1, 12], true);
++        assert!(dep.take_frame().is_none());
++        dep.push_packet(11, 200, &[0x02, 1, 11], false);
++        let (_, frame) = dep.take_frame().unwrap();
++        assert_eq!(frame.len(), 21);
++    }
++
++    #[test]
++    fn sequence_wrap_and_legacy_output_still_work() {
++        let mut dep = HevcDepacketizer::new();
++        dep.enable_frames();
++        dep.push_packet(u16::MAX, 0, &[0x02, 1, 1], false);
++        dep.push_packet(0, 0, &[0x02, 1, 2], true);
++        assert!(dep.take_frame().is_some());
++        let mut legacy = HevcDepacketizer::new();
++        legacy.push(1, 0, &[0x02, 1, 3]);
++        assert!(!legacy.take_output().is_empty());
++    }
++}
+--- a/ffi/src/core_device/display_stream.rs
++++ b/ffi/src/core_device/display_stream.rs
+@@ -9,8 +9,9 @@
+ // `clientSessionID`.
+ 
+ use idevice::core_device::display_stream::{
+-    build_pli, build_screen_audio_offer, build_screen_video_offer, build_start_audio_parameters,
+-    build_start_video_parameters, CallInfoBlob, DisplayServiceClient, HevcDepacketizer, RtpPacket,
++    CallInfoBlob, DisplayServiceClient, HevcDepacketizer, RtpPacket, build_frame_ack,
++    build_liveness, build_pli, build_rctl, build_screen_audio_offer, build_screen_video_offer,
++    build_start_audio_parameters, build_start_video_parameters, is_rtcp,
+ };
+ use idevice::{IdeviceError, ReadWrite};
+ 
+@@ -20,8 +21,8 @@
+     feature = "rsd"
+ ))]
+ use crate::{
+-    core_device_proxy::AdapterHandle, ffi_err, rsd::RsdHandshakeHandle, run_sync_local,
+-    IdeviceFfiError,
++    IdeviceFfiError, core_device_proxy::AdapterHandle, ffi_err, rsd::RsdHandshakeHandle,
++    run_sync_local,
+ };
+ #[cfg(all(
+     feature = "core_device",
+@@ -60,6 +61,47 @@
+     media_ssrc: Option<u32>,
+     /// The device's RTP source port, for RTCP feedback.
+     source_port: Option<u16>,
++    rtcp_port: Option<u16>,
++    started: std::time::Instant,
++    last_report: std::time::Instant,
++    last_control: std::time::Instant,
++    last_packet: std::time::Instant,
++    frames_received: u16,
++    first_seq: Option<u16>,
++    last_seq: u16,
++    frame_clock: Option<(u32, u64)>,
++}
++
++/// End media streams left by this paired host's previous process. A stopped
++/// media service may close its channel instead of replying.
++///
++/// # Safety
++/// Adapter and handshake must be valid and exclusively owned by the caller.
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn display_gate_clear_stale_rsd(
++    adapter: *mut AdapterHandle,
++    handshake: *mut RsdHandshakeHandle,
++) -> *mut IdeviceFfiError {
++    if adapter.is_null() || handshake.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let result: Result<(), IdeviceError> = run_sync_local(async {
++        let mut client = DisplayServiceClient::connect_rsd(unsafe { &mut (*adapter).0 }, unsafe {
++            &mut (*handshake).0
++        })
++        .await?;
++        let _ = client.stop_media_stream().await;
++        Ok(())
++    });
++    match result {
++        Ok(()) => std::ptr::null_mut(),
++        Err(error) => ffi_err!(error),
++    }
+ }
+ 
+ /// Starts the screen media stream (audio + video) over an RSD connection
+@@ -92,81 +134,100 @@
+         return ffi_err!(IdeviceError::FfiInvalidArg);
+     }
+ 
+-    let res: Result<DisplayGateHandle, IdeviceError> = run_sync_local(async {
+-        let adapter_ref = unsafe { &mut (*adapter).0 };
+-        let handshake_ref = unsafe { &mut (*handshake).0 };
+-
+-        let mut client = DisplayServiceClient::connect_rsd(adapter_ref, handshake_ref).await?;
+-
+-        let audio_udp = adapter_ref.bind_udp(0).await.map_err(|e| {
+-            IdeviceError::InternalError(format!("bind_udp(audio) failed: {e:?}"))
+-        })?;
+-        let video_udp = adapter_ref.bind_udp(0).await.map_err(|e| {
+-            IdeviceError::InternalError(format!("bind_udp(video) failed: {e:?}"))
+-        })?;
+-        let receiver_ip = adapter_ref.host_ip().to_string();
+-        let sender_ip = adapter_ref.peer_ip().to_string();
+-        let audio_receiver_port = audio_udp.local_port();
+-        let receiver_port = video_udp.local_port();
+-
+-        // VCCallInfoBlob describing this (host) endpoint. The string values
+-        // mirror a captured Device Hub offer the device accepted.
+-        let call_info = CallInfoBlob {
+-            call_id: 0,
+-            client_version: 1,
+-            device_type: "Mac17,7".into(),
+-            framework_version: "2205.3.1".into(),
+-            os_version: "25F71".into(),
+-            device_name: None,
+-            audio_device_uid: None,
+-        };
+-
+-        // The screen-sharing session is keyed by clientSessionID; both the
+-        // audio and video streams share it.
+-        let client_session_id = uuid::Uuid::new_v4();
+-
+-        // Start the audio stream first to establish the screen-sharing session.
+-        let audio_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+-        let audio_offer = build_screen_audio_offer(&audio_call_id, &call_info)?;
+-        let audio_params = build_start_audio_parameters(
+-            &receiver_ip,
+-            audio_receiver_port,
+-            &sender_ip,
+-            50000,
+-            audio_offer,
+-            CLIENT_SUPPORTED_FEATURES,
+-            client_session_id,
+-        );
+-        client.start_media_stream(audio_params).await?;
+-
+-        // Start the video stream on the same session. The SSRC declared in the
+-        // offer must match the RTCP sender SSRC if sending feedback; we never
+-        // send RTCP, so any value works.
+-        let call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+-        let our_ssrc = uuid::Uuid::new_v4().as_u128() as u32;
+-        let offer = build_screen_video_offer(&call_id, &call_info, our_ssrc)?;
+-        let params = build_start_video_parameters(
+-            &receiver_ip,
+-            receiver_port,
+-            &sender_ip,
+-            50001,
+-            offer,
+-            CLIENT_SUPPORTED_FEATURES,
+-            display_id,
+-            client_session_id,
+-        );
+-        client.start_media_stream(params).await?;
+-
+-        Ok(DisplayGateHandle {
+-            client,
+-            _audio_udp: audio_udp,
+-            video_udp,
+-            depacketizer: HevcDepacketizer::new(),
+-            our_ssrc,
+-            media_ssrc: None,
+-            source_port: None,
+-        })
+-    });
++    let res: Result<DisplayGateHandle, IdeviceError> =
++        run_sync_local(async {
++            let adapter_ref = unsafe { &mut (*adapter).0 };
++            let handshake_ref = unsafe { &mut (*handshake).0 };
++
++            let mut client = DisplayServiceClient::connect_rsd(adapter_ref, handshake_ref).await?;
++
++            let audio_udp = adapter_ref.bind_udp(0).await.map_err(|e| {
++                IdeviceError::InternalError(format!("bind_udp(audio) failed: {e:?}"))
++            })?;
++            let video_udp = adapter_ref.bind_udp(0).await.map_err(|e| {
++                IdeviceError::InternalError(format!("bind_udp(video) failed: {e:?}"))
++            })?;
++            let receiver_ip = adapter_ref.host_ip().to_string();
++            let sender_ip = adapter_ref.peer_ip().to_string();
++            let audio_receiver_port = audio_udp.local_port();
++            let receiver_port = video_udp.local_port();
++
++            // VCCallInfoBlob describing this (host) endpoint. The string values
++            // mirror a captured Device Hub offer the device accepted.
++            let call_info = CallInfoBlob {
++                call_id: 0,
++                client_version: 1,
++                device_type: "Mac17,7".into(),
++                framework_version: "2205.3.1".into(),
++                os_version: "25F71".into(),
++                device_name: None,
++                audio_device_uid: None,
++            };
++
++            // The screen-sharing session is keyed by clientSessionID; both the
++            // audio and video streams share it.
++            let client_session_id = uuid::Uuid::new_v4();
++
++            // Start the audio stream first to establish the screen-sharing session.
++            let audio_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
++            let audio_offer = build_screen_audio_offer(&audio_call_id, &call_info)?;
++            let audio_params = build_start_audio_parameters(
++                &receiver_ip,
++                audio_receiver_port,
++                &sender_ip,
++                50000,
++                audio_offer,
++                CLIENT_SUPPORTED_FEATURES,
++                client_session_id,
++            );
++            client.start_media_stream(audio_params).await?;
++
++            // Start the video stream on the same session. The SSRC declared in the
++            // offer must match the RTCP sender SSRC if sending feedback; we never
++            // send RTCP, so any value works.
++            let call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
++            let our_ssrc = uuid::Uuid::new_v4().as_u128() as u32;
++            let offer = build_screen_video_offer(&call_id, &call_info, our_ssrc)?;
++            let params = build_start_video_parameters(
++                &receiver_ip,
++                receiver_port,
++                &sender_ip,
++                50001,
++                offer,
++                CLIENT_SUPPORTED_FEATURES,
++                display_id,
++                client_session_id,
++            );
++            let answer = client.start_media_stream(params).await?;
++            let rtcp_port = answer
++                .as_dictionary()
++                .and_then(|v| v.get("connection"))
++                .and_then(|v| v.as_dictionary())
++                .and_then(|v| v.get("streamConfig"))
++                .and_then(|v| v.as_dictionary())
++                .and_then(|v| v.get("SourcePort"))
++                .and_then(|v| v.as_unsigned_integer())
++                .and_then(|port| u16::try_from(port).ok());
++
++            Ok(DisplayGateHandle {
++                client,
++                _audio_udp: audio_udp,
++                video_udp,
++                depacketizer: HevcDepacketizer::new(),
++                our_ssrc,
++                media_ssrc: None,
++                source_port: None,
++                rtcp_port,
++                started: std::time::Instant::now(),
++                last_report: std::time::Instant::now(),
++                last_control: std::time::Instant::now(),
++                last_packet: std::time::Instant::now(),
++                frames_received: 0,
++                first_seq: None,
++                last_seq: 0,
++                frame_clock: None,
++            })
++        });
+ 
+     match res {
+         Ok(gate) => {
+@@ -271,6 +332,134 @@
+     }
+ }
+ 
++/// Read one complete Annex-B picture and its RTP presentation time in
++/// microseconds relative to the first picture. Reordering and marker handling
++/// happen together, so a final picture does not wait for the next picture.
++///
++/// # Safety
++/// The gate must be valid and exclusively owned by this reader. Output
++/// pointers must be valid; bytes are freed with idevice_bytes_free.
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn display_gate_read_frame_rsd(
++    handle: *mut DisplayGateHandle,
++    timeout_ms: u32,
++    data: *mut *mut u8,
++    len: *mut usize,
++    timestamp_micros: *mut u64,
++) -> *mut IdeviceFfiError {
++    if handle.is_null() || data.is_null() || len.is_null() || timestamp_micros.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    unsafe {
++        *data = std::ptr::null_mut();
++        *len = 0;
++        *timestamp_micros = 0;
++    }
++    let gate = unsafe { &mut *handle };
++    gate.depacketizer.enable_frames();
++    let result: Result<Option<(u32, Vec<u8>)>, IdeviceError> = run_sync_local(async {
++        let deadline = tokio::time::Instant::now()
++            + std::time::Duration::from_millis(timeout_ms.max(1) as u64);
++        loop {
++            if let Some(frame) = gate.depacketizer.take_frame() {
++                return Ok(Some(frame));
++            }
++            if let Some(port) = gate.rtcp_port {
++                if gate.last_report.elapsed().as_secs() >= 1 {
++                    let report = build_liveness(gate.our_ssrc, "loopctrl", &[]);
++                    gate.video_udp
++                        .send_to(port, report)
++                        .await
++                        .map_err(|e| IdeviceError::InternalError(format!("send RR: {e:?}")))?;
++                    gate.last_report = std::time::Instant::now();
++                }
++                if gate.last_control.elapsed().as_millis() >= 50 {
++                    let relative_seq = gate
++                        .last_seq
++                        .wrapping_sub(gate.first_seq.unwrap_or(gate.last_seq));
++                    let control = build_rctl(
++                        gate.our_ssrc,
++                        gate.started.elapsed().as_millis() as u16,
++                        gate.frames_received,
++                        relative_seq,
++                    );
++                    gate.video_udp
++                        .send_to(port, control)
++                        .await
++                        .map_err(|e| IdeviceError::InternalError(format!("send RCTL: {e:?}")))?;
++                    gate.last_control = std::time::Instant::now();
++                }
++            }
++            let datagram = match tokio::time::timeout_at(deadline, gate.video_udp.recv()).await {
++                Ok(Ok(datagram)) => datagram,
++                Ok(Err(e)) => return Err(IdeviceError::InternalError(format!("udp recv: {e:?}"))),
++                Err(_) => return Ok(None),
++            };
++            gate.last_packet = std::time::Instant::now();
++            if is_rtcp(&datagram.data) {
++                gate.rtcp_port = Some(datagram.source_port);
++                continue;
++            }
++            let Some(packet) = RtpPacket::parse(&datagram.data) else {
++                continue;
++            };
++            gate.media_ssrc = Some(packet.ssrc);
++            gate.source_port = Some(datagram.source_port);
++            if gate.rtcp_port.is_none() {
++                gate.rtcp_port = datagram.source_port.checked_add(1);
++            }
++            gate.first_seq.get_or_insert(packet.sequence_number);
++            gate.last_seq = packet.sequence_number;
++            gate.depacketizer.push_packet(
++                packet.sequence_number,
++                packet.timestamp,
++                packet.payload,
++                packet.marker,
++            );
++        }
++    });
++    match result {
++        Ok(Some((timestamp, bytes))) => {
++            let elapsed = gate
++                .frame_clock
++                .map(|(previous, elapsed)| elapsed + timestamp.wrapping_sub(previous) as u64)
++                .unwrap_or(0);
++            gate.frame_clock = Some((timestamp, elapsed));
++            gate.frames_received = gate.frames_received.wrapping_add(1);
++            if let Some(port) = gate.rtcp_port {
++                let ack = build_frame_ack(gate.our_ssrc, timestamp);
++                let _ = run_sync_local(async { gate.video_udp.send_to(port, ack).await });
++            }
++            unsafe {
++                *timestamp_micros = elapsed * 1_000_000 / 24_000;
++                hand_out(bytes, data, len);
++            }
++            std::ptr::null_mut()
++        }
++        Ok(None) => std::ptr::null_mut(),
++        Err(error) => ffi_err!(error),
++    }
++}
++
++/// Whether RTP or RTCP has arrived recently, including on a still screen.
++///
++/// # Safety
++/// The gate must be valid and exclusively owned by this caller.
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn display_gate_stream_alive_rsd(handle: *const DisplayGateHandle) -> bool {
++    !handle.is_null() && unsafe { (*handle).last_packet.elapsed().as_secs() < 5 }
++}
++
+ /// The stream's VPS/SPS/PPS as one Annex-B blob, once all three have arrived.
+ /// Null and 0 before that. Freed with [`idevice_bytes_free`].
+ ///
+@@ -332,7 +521,8 @@
+         return ffi_err!(IdeviceError::InternalError("no RTP yet".into()));
+     };
+     let pli = build_pli(gate.our_ssrc, media_ssrc);
+-    match run_sync_local(async { gate.video_udp.send_to(destination_port, pli).await }) {
++    let port = gate.rtcp_port.unwrap_or(destination_port);
++    match run_sync_local(async { gate.video_udp.send_to(port, pli).await }) {
+         Ok(()) => std::ptr::null_mut(),
+         Err(e) => ffi_err!(IdeviceError::InternalError(format!("send PLI: {e:?}"))),
+     }
+@@ -349,7 +539,9 @@
+     feature = "rsd"
+ ))]
+ #[unsafe(no_mangle)]
+-pub unsafe extern "C" fn display_gate_video_source_port_rsd(handle: *const DisplayGateHandle) -> u16 {
++pub unsafe extern "C" fn display_gate_video_source_port_rsd(
++    handle: *const DisplayGateHandle,
++) -> u16 {
+     if handle.is_null() {
+         return 0;
+     }
+@@ -370,7 +562,9 @@
+     feature = "rsd"
+ ))]
+ #[unsafe(no_mangle)]
+-pub unsafe extern "C" fn display_gate_stop_rsd(handle: *mut DisplayGateHandle) -> *mut IdeviceFfiError {
++pub unsafe extern "C" fn display_gate_stop_rsd(
++    handle: *mut DisplayGateHandle,
++) -> *mut IdeviceFfiError {
+     if handle.is_null() {
+         return ffi_err!(IdeviceError::FfiInvalidArg);
+     }

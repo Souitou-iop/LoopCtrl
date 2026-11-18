@@ -14,6 +14,8 @@ LoopCtrl 在 iPhone 上运行长期驻留的 XCUITest runner，对外提供加�
 | **操作员连入** | 手机自己的公网地址 `https://<slug>.<中继域名>/`：浏览器打开控制页面，智能体调用 `/rpc`。 | 从具有 `tag:operator` 标签的节点直接访问 `100.64.x.y:8300`。 |
 | **适用场景** | 默认首选。客户 iPhone 端无需繁琐网络配置。 | 备用方案，或适合团队自身已有 Tailnet 基础设施的场景。 |
 
+**Cloudflare**（`connect/cloudflare/`）：同一个中继，通过 Cloudflare Tunnel 发布（无需开放端口、无需反向代理），并由 Cloudflare Access 把关。手机和 Agent 出示服务令牌（`CF-Access-Client-Id` / `-Secret`），人则在 Cloudflare 登录。见 [connect/cloudflare/README.md](connect/cloudflare/README.md)。
+
 无论采用哪种连接方式，操作员与手机之间均建立端到端配对（X25519），每次请求都使用 LoopCtrl v1 信封在端侧封装与加密。**无论是中继服务器还是 Headscale 节点，均无法解密或伪造请求内容。** 邀请链接指明了手机预先信任的操作员公钥。浏览器打开的控制页面由中继转发，所以请使用自己部署或信任的中继（[原因](../docs/remote-control.md#trust)）。
 
 ## 目录结构
@@ -21,6 +23,7 @@ LoopCtrl 在 iPhone 上运行长期驻留的 XCUITest runner，对外提供加�
 ```
 connect/relay/        中继（Go）实现、测试、操作员工具、Dockerfile、
                       compose 配置、nginx 与 systemd 模板
+connect/cloudflare/   中继放在 Cloudflare Tunnel + Access 后面：compose 文件、cloudflared 配置
 connect/headscale/    Headscale + 内置 DERP：compose 文件、配置、ACL 策略、nginx
 cli/                  `loopctrl` 操作员命令行工具（支持直连或通过中继连接）
 docs/                 自建部署指南与协议架构规范

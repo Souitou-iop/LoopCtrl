@@ -36,8 +36,10 @@ final class CoreDeviceInput {
     /// `remoted` (DDIMounter.tunnelPort).
     private static let tunnelPort: UInt16 = 49152
 
-    /// How long the media-stream gate stays open after the last event.
-    private static let gateIdle: TimeInterval = 30
+    /// How long the media-stream gate stays open after the last event. Reopening
+    /// costs ~170 ms on the next input; staying open keeps the phone's encoder
+    /// running, so this is a battery trade. A watching page holds it open anyway.
+    private static let gateIdle: TimeInterval = 120
     /// How long to shun the whole path after a failure, so a dead tunnel or a
     /// revoked record doesn't cost a round-trip on every action.
     private static let cooldown: TimeInterval = 60
@@ -59,16 +61,36 @@ final class CoreDeviceInput {
     /// Latest interface situation, from the path monitor: drives the
     /// cellular-loopback hint.
     private var lastPath: NWPath?
+    /// The last tunnel probe failed with the cellular signature.
+    private var cellularBlocked = false
     /// When a session last came up or a live one tore down: gates the
     /// path-change auto-dial to paths actually in use.
     private var lastSessionActivity = Date.distantPast
     /// Somebody is watching: keep the gate open past the idle timer.
     private var displayWanted = false
+    private var displayYielded = false
+    /// iOS refused the display gate because a camera or microphone is in use
+    /// (CoreDevice error 9022, or the display service's audio capture failing,
+    /// GKVoiceChatServiceErrorDomain 32005). Input cannot work meanwhile; the
+    /// tunnel and HID client stay up, and a cheap retry notices when it clears.
+    private var blockedSince: Date?
+    private var blockPoll: DispatchWorkItem?
+    private static let blockPollInterval: TimeInterval = 2.5
     private var readerThread: Thread?
     private var readerDone: DispatchSemaphore?
     private let readerLock = NSLock()
     private var readerStop = false
+    private var readerAlive = false
+    private var readerKeyWanted = true
     private var sentConfig = false
+    /// Buttons held by `buttonDown`, by page << 32 | usage, with when.
+    private var heldButtons: [UInt64: Date] = [:]
+    private var holdWatchdog: DispatchWorkItem?
+    /// The runner's service is stopped (`stopService`): nothing may dial a
+    /// tunnel or hand out the RSD handles until `resumeService`. Without
+    /// this, a stream lane's recovery timer, an in-flight RPC or a path
+    /// change re-opened the session right after Stop released it.
+    private var serviceStopped = false
 
     private init() {
         // Interface changes clear a failure cooldown: the LocalDevVPN loopback
@@ -77,9 +99,12 @@ final class CoreDeviceInput {
         // documented cellular sequence), and every step fires a path change.
         pathMonitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
+            self.epochLock.lock()
+            self.epoch += 1
+            self.epochLock.unlock()
             self.queue.async {
                 self.lastPath = path
-                guard self.hid == nil else { return }
+                guard self.hid == nil, !self.serviceStopped else { return }
                 // The network just moved under us: a cooling-down path gets
                 // re-probed on the next use instead of shunned for a minute.
                 if self.cooldownUntil > Date() {
@@ -101,6 +126,17 @@ final class CoreDeviceInput {
     /// Watch interface changes for the lifetime of the singleton.
     private let pathMonitor = NWPathMonitor()
 
+    /// Counts path changes, so a failure can be tied to the network it
+    /// happened on (the AX client's fail-fast on cellular). Its own lock: it is
+    /// read from inside `withRSD`, which already holds `queue`.
+    private let epochLock = NSLock()
+    private var epoch = 0
+    var networkEpoch: Int {
+        epochLock.lock()
+        defer { epochLock.unlock() }
+        return epoch
+    }
+
     // MARK: - Entry points (called from the runner's dispatch thread)
 
     /// A single tap, at point coordinates on a `width` × `height` screen.
@@ -111,14 +147,122 @@ final class CoreDeviceInput {
     /// inside the ~10 pt touch slop, so it still reads as a tap.
     func tap(x: Double, y: Double, width: Double, height: Double) -> Bool {
         guard width > 0, height > 0 else { return false }
-        let jx = x + (x < width / 2 ? 1 : -1)
-        let jy = y + (y < height / 2 ? 1 : -1)
+        let (jx, jy) = Self.tapNudge(x: x, y: y, width: width, height: height)
         guard sendDigitizer(x: x, y: y, width: width, height: height, event: .start) else {
             return false
         }
         guard sendDigitizer(x: jx, y: jy, width: width, height: height,
-                            event: .position, delay: 0.012) else { return false }
+                            event: .position, delay: Self.tapNudgeDelay) else { return false }
         return sendDigitizer(x: jx, y: jy, width: width, height: height, event: .end)
+    }
+
+    /// The one-point displacement a tap carries between down and up, shared by
+    /// `tap` and a live touch that ends without having moved.
+    private static let tapNudgeDelay = 0.012
+    private static func tapNudge(x: Double, y: Double, width: Double, height: Double) -> (Double, Double) {
+        (x + (x < width / 2 ? 1 : -1), y + (y < height / 2 ? 1 : -1))
+    }
+
+    // MARK: Live touch
+
+    /// One finger the page is holding down right now, driven event by event
+    /// (begin / move / end) instead of replayed from a recorded path.
+    private struct LiveTouch {
+        var x: Double, y: Double, width: Double, height: Double
+        /// A position sample went out since the down: if not, ending it needs
+        /// the tap nudge so the down/up pair is not dropped.
+        var moved = false
+        var lastEvent = Date()
+    }
+    private var liveTouch: LiveTouch?
+    private var touchWatchdog: DispatchWorkItem?
+    /// A touch with no event for this long is lifted. The page re-sends a
+    /// position every second while a pointer rests, so a deliberate long
+    /// press (any length) never trips it; a page that closed mid-drag does.
+    private static let touchIdleLimit: TimeInterval = 3
+
+    enum TouchResult { case sent, noTouch, unavailable }
+
+    /// Put a finger down. A touch still down is ended first.
+    func touchBegin(x: Double, y: Double, width: Double, height: Double) -> TouchResult {
+        guard width > 0, height > 0 else { return .unavailable }
+        return queue.sync {
+            if liveTouch != nil { _ = finishTouch(nudge: false) }
+            guard ensureSession(), ensureGate(),
+                  digitizerLocked(x: x, y: y, width: width, height: height, event: .start) else {
+                return .unavailable
+            }
+            liveTouch = LiveTouch(x: x, y: y, width: width, height: height)
+            armTouchWatchdog()
+            return .sent
+        }
+    }
+
+    func touchMove(x: Double, y: Double) -> TouchResult {
+        queue.sync {
+            guard var touch = liveTouch else { return .noTouch }
+            guard digitizerLocked(x: x, y: y, width: touch.width, height: touch.height, event: .position) else {
+                return .unavailable
+            }
+            touch.x = x; touch.y = y; touch.moved = true; touch.lastEvent = Date()
+            liveTouch = touch
+            armTouchWatchdog()
+            return .sent
+        }
+    }
+
+    /// Lift the finger. `nudge` false (a cancel) ends it exactly where it is.
+    func touchEnd(x: Double?, y: Double?, nudge: Bool) -> TouchResult {
+        queue.sync {
+            guard var touch = liveTouch else { return .noTouch }
+            if let x, let y { touch.x = x; touch.y = y }
+            liveTouch = touch
+            return finishTouch(nudge: nudge) ? .sent : .unavailable
+        }
+    }
+
+    /// Must run on `queue`. Ends `liveTouch` at its last point; a touch that
+    /// never moved gets a tap's displacement sample first (see `tap`).
+    private func finishTouch(nudge: Bool) -> Bool {
+        guard var touch = liveTouch else { return true }
+        liveTouch = nil
+        touchWatchdog?.cancel()
+        touchWatchdog = nil
+        if nudge, !touch.moved {
+            let (jx, jy) = Self.tapNudge(x: touch.x, y: touch.y, width: touch.width, height: touch.height)
+            touch.x = jx; touch.y = jy
+            guard digitizerLocked(x: jx, y: jy, width: touch.width, height: touch.height, event: .position) else {
+                return false
+            }
+            usleep(useconds_t(Self.tapNudgeDelay * 1_000_000))
+        }
+        return digitizerLocked(x: touch.x, y: touch.y, width: touch.width, height: touch.height, event: .end)
+    }
+
+    private func armTouchWatchdog() {
+        touchWatchdog?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, let touch = self.liveTouch else { return }
+            guard Date().timeIntervalSince(touch.lastEvent) >= Self.touchIdleLimit - 0.01 else {
+                self.armTouchWatchdog()
+                return
+            }
+            Self.onDebug?("touch down for \(Self.touchIdleLimit)s with no event — lifted")
+            _ = self.finishTouch(nudge: false)
+        }
+        touchWatchdog = item
+        queue.asyncAfter(deadline: .now() + Self.touchIdleLimit, execute: item)
+    }
+
+    /// `sendDigitizer` for callers already on `queue` (it would deadlock on
+    /// its own `queue.sync`).
+    private func digitizerLocked(x: Double, y: Double, width: Double, height: Double,
+                                 event: DigitizerEvent) -> Bool {
+        let nx = min(max(x / width, 0.0), 1.0)
+        let ny = min(max(y / height, 0.0), 1.0)
+        return runCall { hid in
+            hid_indigo_send_digitizer(hid, nx, ny, 0, 0, 0, event.raw, 0, 0)
+        }
     }
 
     /// A drag from one point to another over `duration` seconds.
@@ -137,6 +281,78 @@ final class CoreDeviceInput {
                                 event: .position, delay: dt) else { return false }
         }
         return sendDigitizer(x: toX, y: toY, width: width, height: height, event: .end)
+    }
+
+    struct TouchSample {
+        let x: Double
+        let y: Double
+        let t: Double
+    }
+
+    /// Replay a one-finger path with its recorded timestamps. Used by the
+    /// `gesture` RPC, which is what the live control page sends for drags.
+    func gesturePath(_ samples: [TouchSample], width: Double, height: Double) -> Bool {
+        guard let first = samples.first, width > 0, height > 0 else { return false }
+        guard sendDigitizer(x: first.x, y: first.y, width: width, height: height, event: .start) else {
+            return false
+        }
+        var previous = first
+        for sample in samples.dropFirst() {
+            let dt = max(0, sample.t - previous.t)
+            let steps = max(1, min(60, Int(dt / 0.016) + 1))
+            for i in 1...steps {
+                let f = Double(i) / Double(steps)
+                usleepUsecs(UInt64(dt / Double(steps) * 1_000_000))
+                guard sendDigitizer(x: previous.x + (sample.x - previous.x) * f,
+                                    y: previous.y + (sample.y - previous.y) * f,
+                                    width: width, height: height,
+                                    event: .position) else { return false }
+            }
+            previous = sample
+        }
+        return sendDigitizer(x: previous.x, y: previous.y, width: width, height: height, event: .end)
+    }
+
+    /// Replay two fingers together. The Indigo surface carries two contacts;
+    /// paths are resampled on the union of their timestamps.
+    func gesturePath2(_ a: [TouchSample], _ b: [TouchSample],
+                      width: Double, height: Double) -> Bool {
+        guard let firstA = a.first, let firstB = b.first, width > 0, height > 0 else { return false }
+        guard sendDigitizerPair(x1: firstA.x, y1: firstA.y, x2: firstB.x, y2: firstB.y,
+                                width: width, height: height, event: .start,
+                                hasSecond: true) else { return false }
+        let end = max(a.map(\.t).max() ?? 0, b.map(\.t).max() ?? 0)
+        let steps = max(1, min(60, Int(end / 0.016) + 1))
+        for i in 1...steps {
+            let t = end * Double(i) / Double(steps)
+            let pa = Self.interpolate(a, at: t)
+            let pb = Self.interpolate(b, at: t)
+            usleepUsecs(UInt64(end / Double(steps) * 1_000_000))
+            guard sendDigitizerPair(x1: pa.x, y1: pa.y, x2: pb.x, y2: pb.y,
+                                    width: width, height: height, event: .position,
+                                    hasSecond: true) else { return false }
+        }
+        let pa = Self.interpolate(a, at: end)
+        let pb = Self.interpolate(b, at: end)
+        return sendDigitizerPair(x1: pa.x, y1: pa.y, x2: pb.x, y2: pb.y,
+                                 width: width, height: height, event: .end,
+                                 hasSecond: true)
+    }
+
+    private static func interpolate(_ samples: [TouchSample], at t: Double) -> TouchSample {
+        guard let first = samples.first else { return TouchSample(x: 0, y: 0, t: t) }
+        if t <= first.t { return first }
+        for i in 1..<samples.count {
+            let next = samples[i]
+            guard t <= next.t else { continue }
+            let previous = samples[i - 1]
+            let span = next.t - previous.t
+            let f = span > 0 ? (t - previous.t) / span : 0
+            return TouchSample(x: previous.x + (next.x - previous.x) * f,
+                               y: previous.y + (next.y - previous.y) * f,
+                               t: t)
+        }
+        return samples.last ?? first
     }
 
     /// A touch held at a point for `duration` seconds: a long press.
@@ -162,11 +378,133 @@ final class CoreDeviceInput {
         }
     }
 
+    /// Press several consumer buttons as one chord (Power + Volume Up is the
+    /// system screenshot gesture). The HID surface sends one usage per report,
+    /// so the downs go out back-to-back and the ups in reverse order; the
+    /// device sees them as one short simultaneous press.
+    func buttonChord(_ buttons: [(usagePage: UInt64, usage: UInt64)], holdMs: Int) -> Bool {
+        guard !buttons.isEmpty else { return false }
+        return queue.sync {
+            guard ensureSession(), ensureGate() else { return false }
+            for button in buttons {
+                guard runCall({ hid in
+                    hid_indigo_send_button(hid, button.usagePage, button.usage, 1)
+                }) else { return false }
+            }
+            guard usleepUsecs(UInt64(max(0, holdMs)) * 1000) else { return false }
+            for button in buttons.reversed() {
+                guard runCall({ hid in
+                    hid_indigo_send_button(hid, button.usagePage, button.usage, 2)
+                }) else { return false }
+            }
+            return true
+        }
+    }
+
+    // MARK: Held buttons
+
+    /// How long one button may stay down without its release arriving: a
+    /// page that closed mid-press, a lost reply. Long enough for Siri.
+    private static let maxHold: TimeInterval = 6
+    /// Side + a volume button held together brings up the power-off slider
+    /// after about a second, and the Emergency SOS countdown a few seconds
+    /// after that. A remote hand gets the slider and no further.
+    private static let maxChordHold: TimeInterval = 2.5
+
+    private static func buttonKey(_ usagePage: UInt64, _ usage: UInt64) -> UInt64 {
+        usagePage << 32 | usage
+    }
+
+    /// Put a hardware button down and leave it there: the page's shell
+    /// buttons follow the pointer, so the phone sees the hold as it happens
+    /// (volume repeat, Siri, the power-off slider) instead of a duration
+    /// decided afterwards. `buttonUp` releases it; so does the watchdog.
+    func buttonDown(usagePage: UInt64, usage: UInt64) -> Bool {
+        queue.sync {
+            let key = Self.buttonKey(usagePage, usage)
+            // A second down for a held button only renews nothing: the first
+            // press's deadline stands, so repeats cannot hold it forever.
+            if heldButtons[key] != nil { return true }
+            guard ensureSession(), ensureGate(), runCall({ hid in
+                hid_indigo_send_button(hid, usagePage, usage, 1)
+            }) else { return false }
+            heldButtons[key] = Date()
+            armHoldWatchdog()
+            return true
+        }
+    }
+
+    /// Release a button `buttonDown` put down. False when it was not held
+    /// (the watchdog already let go) or the release could not be sent.
+    func buttonUp(usagePage: UInt64, usage: UInt64) -> Bool {
+        queue.sync { releaseButton(Self.buttonKey(usagePage, usage)) }
+    }
+
+    /// One HID button event (down or up) that is NOT registered as held, so the
+    /// watchdog never releases it: for a latching control such as the
+    /// Ring/Silent switch, which stays where it was put.
+    func buttonEvent(usagePage: UInt64, usage: UInt64, down: Bool) -> Bool {
+        queueSend { hid in
+            hid_indigo_send_button(hid, usagePage, usage, down ? 1 : 2)
+        }
+    }
+
+    private func releaseButton(_ key: UInt64) -> Bool {
+        guard heldButtons.removeValue(forKey: key) != nil else { return false }
+        let ok = runCall { hid in
+            hid_indigo_send_button(hid, key >> 32, key & 0xffff_ffff, 2)
+        }
+        armHoldWatchdog()
+        return ok
+    }
+
+    /// One timer for whatever is held: fires at the earliest deadline, lets
+    /// go of everything past it, and re-arms for the rest.
+    private func armHoldWatchdog() {
+        holdWatchdog?.cancel()
+        holdWatchdog = nil
+        guard let deadline = nextHoldDeadline() else { return }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let now = Date()
+            let limit = self.holdLimit()
+            for (key, since) in self.heldButtons where now.timeIntervalSince(since) >= limit - 0.01 {
+                Self.onDebug?("button \(String(key, radix: 16)) held past \(limit)s — released")
+                _ = self.releaseButton(key)
+            }
+            self.armHoldWatchdog()
+        }
+        holdWatchdog = item
+        queue.asyncAfter(deadline: .now() + max(0.01, deadline.timeIntervalSinceNow), execute: item)
+    }
+
+    private func holdLimit() -> TimeInterval {
+        let power = Self.buttonKey(0x0C, 0x30)
+        let volumes = [Self.buttonKey(0x0C, 0xE9), Self.buttonKey(0x0C, 0xEA)]
+        let chord = heldButtons[power] != nil && volumes.contains { heldButtons[$0] != nil }
+        return chord ? Self.maxChordHold : Self.maxHold
+    }
+
+    private func nextHoldDeadline() -> Date? {
+        let limit = holdLimit()
+        return heldButtons.values.map { $0.addingTimeInterval(limit) }.min()
+    }
+
     /// A keyboard key press: HID keyboard usage (page 0x07 implicit).
     func key(usage: UInt64) -> Bool {
-        queueSend { hid in hid_indigo_send_keyboard(hid, usage, 1) } &&
+        keyDown(usage: usage) && keyUp(usage: usage)
+    }
+
+    func keyDown(usage: UInt64) -> Bool {
+        queueSend { hid in hid_indigo_send_keyboard(hid, usage, 1) }
+    }
+
+    func keyUp(usage: UInt64) -> Bool {
         queueSend { hid in hid_indigo_send_keyboard(hid, usage, 2) }
     }
+
+    /// Input is blocked by iOS because a camera or microphone is in use.
+    var inputBlocked: Bool { queue.sync { blockedSince != nil } }
 
     /// Whether the path may be worth trying right now (not cooling down).
     var usable: Bool { Date() >= cooldownUntil }
@@ -188,6 +526,24 @@ final class CoreDeviceInput {
     /// A session just came up after being down: lanes that fell back to
     /// screenshots can go native again.
     static var onSessionRecovered: (() -> Void)?
+    /// Input became blocked by a camera or microphone in use (true), or the
+    /// block cleared (false).
+    static var onInputBlocked: ((Bool) -> Void)?
+
+    /// Whether screen-capture state can be accounted for by our own gate.
+    var displayIsOpen: Bool { queue.sync { gate != nil } }
+    var displayIsAlive: Bool {
+        readerLock.lock()
+        defer { readerLock.unlock() }
+        return readerAlive
+    }
+
+    func setDisplayYielded(_ yielded: Bool) {
+        queue.sync {
+            displayYielded = yielded
+            if yielded { scheduleGateIdle() }
+        }
+    }
 
     /// Keep the display stream open while somebody is watching. It shares the
     /// HID gate's media stream, so input events stay authenticated too.
@@ -213,22 +569,65 @@ final class CoreDeviceInput {
         }
     }
 
+    /// Stop now rather than after the idle delay. Camera-safe mode uses this:
+    /// the display gate itself is what blackens a camera preview.
+    func stopDisplayNow() {
+        queue.sync {
+            displayWanted = false
+            gateWorkItem?.cancel()
+            closeGate()
+        }
+    }
+
+    /// End the session for good: the display gate, the HID client, the RSD
+    /// handshake and the tunnel adapter are all closed, with no cooldown and no
+    /// automatic re-dial (the next real use dials again). iOS lists a live
+    /// session in Settings as "viewing and controlling this iPhone" and holds
+    /// the camera and microphone back while it exists, so a stopped service
+    /// must not leave one behind. Callers close the other CoreDevice service
+    /// clients first (`releaseAll`); they share this adapter.
+    func shutdown() {
+        queue.sync {
+            displayWanted = false
+            gateWorkItem?.cancel()
+            gateWorkItem = nil
+            teardownAll(cooldown: false)
+            lastSessionActivity = .distantPast
+        }
+    }
+
+    /// Refuse (true) or allow (false) new sessions. See `serviceStopped`.
+    func setServiceStopped(_ stopped: Bool) {
+        queue.sync {
+            serviceStopped = stopped
+            if stopped { lastSessionActivity = .distantPast }
+            else if lastFailure == "service stopped" { lastFailure = nil }
+        }
+    }
+
+    /// What this process still holds of the CoreDevice session, e.g.
+    /// "tunnel hid gate reader"; nil when nothing.
+    func heldHandles() -> String? {
+        let alive = displayIsAlive
+        let held: [String] = queue.sync {
+            var parts: [String] = []
+            if adapter != nil { parts.append("tunnel") }
+            if handshake != nil { parts.append("rsd") }
+            if hid != nil { parts.append("hid") }
+            if gate != nil { parts.append("gate") }
+            if readerThread != nil { parts.append("reader") }
+            return parts
+        }
+        let all = held + (alive ? ["stream"] : [])
+        return all.isEmpty ? nil : all.joined(separator: " ")
+    }
+
     /// Ask the device for an IDR (RTCP PLI), for a viewer that joined late or
     /// dropped a frame. A no-op until the stream's first RTP packet.
     func requestKeyframe() {
-        queue.async { [self] in
-            guard let gate else { return }
-            let sourcePort = display_gate_video_source_port_rsd(gate)
-            guard sourcePort > 0 else { return }
-            // The device's RTCP port is not named in the negotiation answer.
-            // KeyFrameInterval is 0, so a PLI is the only way a late viewer
-            // can start; the caller retries once a second.
-            if let err = display_gate_request_keyframe_rsd(gate, sourcePort) {
-                let message = errorMessage(err)
-                Self.log.info("CoreDeviceInput: keyframe request failed: \(message)")
-                Self.onDebug?("PLI to \(sourcePort) failed: \(message)")
-            }
-        }
+        readerLock.lock()
+        readerKeyWanted = true
+        readerLock.unlock()
     }
 
     /// What the path looks like right now, for status surfaces (device_info,
@@ -241,19 +640,55 @@ final class CoreDeviceInput {
         let input: String
         /// Why it isn't usable, for cooldown/unavailable.
         let reason: String?
+        /// The last dial failed the way it does on cellular data without
+        /// Wi-Fi: the loopback only answers while cellular data is off. A new
+        /// session needs the off → connect → on sequence; one that is already
+        /// up is not affected.
+        var cellularBlocked = false
+        /// Cellular data is the only network right now, so a session lost
+        /// from here on cannot simply be dialled again.
+        var cellularOnly = false
     }
 
     func status() -> Status {
+        queue.sync { statusLocked() }
+    }
+
+    private func statusLocked() -> Status {
+        let cellularOnly = lastPath.map {
+            $0.usesInterfaceType(.cellular) && !$0.usesInterfaceType(.wifi)
+                && !$0.usesInterfaceType(.wiredEthernet)
+        } ?? false
+        if blockedSince != nil {
+            return Status(state: "blocked", input: "coredevice", reason: Self.blockedMessage,
+                          cellularOnly: cellularOnly)
+        }
+        if hid != nil {
+            return Status(state: "active", input: "coredevice", reason: nil, cellularOnly: cellularOnly)
+        }
+        if !FileManager.default.fileExists(atPath: Self.pairingPath()) {
+            return Status(state: "unavailable", input: "xctest", reason: "no pairing record")
+        }
+        if Date() < cooldownUntil {
+            return Status(state: "cooldown", input: "xctest",
+                          reason: lastFailure ?? "recent failure",
+                          cellularBlocked: cellularBlocked, cellularOnly: cellularOnly)
+        }
+        return Status(state: "idle", input: "coredevice", reason: nil,
+                      cellularBlocked: cellularBlocked, cellularOnly: cellularOnly)
+    }
+
+    /// Dial a session now, whatever the cooldown says, and report what came
+    /// of it. This is the "connect" step of the cellular sequence: the app's
+    /// guide and its Shortcuts action call it in the window where cellular
+    /// data is off, instead of waiting for the next tap to find the tunnel.
+    func dial() -> Status {
         queue.sync {
-            if hid != nil { return Status(state: "active", input: "coredevice", reason: nil) }
-            if !FileManager.default.fileExists(atPath: Self.pairingPath()) {
-                return Status(state: "unavailable", input: "xctest", reason: "no pairing record")
+            if hid == nil {
+                cooldownUntil = .distantPast
+                _ = ensureSession()
             }
-            if Date() < cooldownUntil {
-                return Status(state: "cooldown", input: "xctest",
-                              reason: lastFailure ?? "recent failure")
-            }
-            return Status(state: "idle", input: "coredevice", reason: nil)
+            return statusLocked()
         }
     }
 
@@ -267,11 +702,21 @@ final class CoreDeviceInput {
     /// One digitizer event, with the point normalized on the way in.
     private func sendDigitizer(x: Double, y: Double, width: Double, height: Double,
                                event: DigitizerEvent, delay: Double = 0) -> Bool {
+        sendDigitizerPair(x1: x, y1: y, x2: 0, y2: 0,
+                          width: width, height: height, event: event, delay: delay)
+    }
+
+    private func sendDigitizerPair(x1: Double, y1: Double, x2: Double, y2: Double,
+                                   width: Double, height: Double,
+                                   event: DigitizerEvent, delay: Double = 0,
+                                   hasSecond: Bool = false) -> Bool {
         guard width > 0, height > 0 else { return false }
-        let nx = min(max(x / width, 0.0), 1.0)
-        let ny = min(max(y / height, 0.0), 1.0)
+        let nx1 = min(max(x1 / width, 0.0), 1.0)
+        let ny1 = min(max(y1 / height, 0.0), 1.0)
+        let nx2 = min(max(x2 / width, 0.0), 1.0)
+        let ny2 = min(max(y2 / height, 0.0), 1.0)
         let ok = queueSend { hid in
-            hid_indigo_send_digitizer(hid, nx, ny, 0, 0, 0, event.raw, 0, 0)
+            hid_indigo_send_digitizer(hid, nx1, ny1, nx2, ny2, hasSecond ? 1 : 0, event.raw, 0, 0)
         }
         if ok, delay > 0 { usleepUsecs(UInt64(delay * 1_000_000)) }
         return ok
@@ -287,6 +732,12 @@ final class CoreDeviceInput {
         if let err = call(hid) {
             let message = errorMessage(err)
             Self.log.info("CoreDeviceInput: event failed: \(message)")
+            if Self.isCaptureBlock(message) {
+                closeGate()
+                lastFailure = "event: " + Self.blockedMessage
+                setBlocked(true)
+                return false
+            }
             lastFailure = "event: " + message
             teardownAll(cooldown: true)
             return false
@@ -301,16 +752,19 @@ final class CoreDeviceInput {
 
     // MARK: - Session lifecycle
 
-    /// Establish tunnel + RSD + HID client + media-stream gate, reusing what's
-    /// alive. Anything that fails tears the session down and starts the cooldown.
-    private func ensureSession() -> Bool {
-        if hid != nil { return true }
+    /// Establish tunnel + RSD, reusing what's alive. Anything that fails
+    /// tears the session down and starts the cooldown.
+    private func ensureTunnel() -> Bool {
+        guard !serviceStopped else {
+            lastFailure = "service stopped"
+            return false
+        }
+        if adapter != nil, handshake != nil { return true }
         guard Date() >= cooldownUntil else { return false }
 
         // Mirrors PairingFileStore.storedURL (LoopCtrlApp): on-device pairing
-        // writes the RP record to Application Support. In the all-in-one build
-        // the runner shares the app's container and reads the same file; in the
-        // separate-runner build the file is absent and the path stays off.
+        // writes the RP record to Application Support. The runner shares the
+        // app's container and reads the same file.
         let pairingPath = Self.pairingPath()
         guard FileManager.default.fileExists(atPath: pairingPath) else {
             Self.log.info("CoreDeviceInput: no pairing record at \(pairingPath, privacy: .public) — staying on XCTest")
@@ -323,9 +777,10 @@ final class CoreDeviceInput {
         guard let host = probe.host else {
             Self.log.info("CoreDeviceInput: tunnel \(probe.reason, privacy: .public) — staying on XCTest")
             lastFailure = "tunnel: " + probe.reason
-            if let hint = cellularLoopbackHint(probe.reason) {
-                Self.onDebug?(hint)
-            }
+            let hint = cellularLoopbackHint(probe.reason)
+            cellularBlocked = hint != nil
+            if let hint { Self.onDebug?(hint) }
+            Self.onDebug?("tunnel probe failed on " + pathSummary())
             cooldownUntil = Date().addingTimeInterval(Self.cooldown)
             return false
         }
@@ -366,8 +821,53 @@ final class CoreDeviceInput {
         }
         adapter = newAdapter
         handshake = newHandshake
+        lastFailure = nil
+        cellularBlocked = false
+        lastSessionActivity = Date()
+        Self.onDebug?("coredevice tunnel up via \(host) on " + pathSummary())
+        return true
+    }
+
+    /// Run `body` with the live tunnel + RSD handshake, without requiring the
+    /// HID client. Used by the AX tree path, which shares the same RSD session.
+    func withRSD<T>(_ body: (OpaquePointer, OpaquePointer) -> T?) -> T? {
+        queue.sync {
+            guard ensureTunnel(), let adapter, let handshake else { return nil }
+            return body(adapter, handshake)
+        }
+    }
+
+    /// Whether the local CoreDevice tunnel answers right now. Used only when
+    /// resolving `auto` before XCTest bootstraps; explicit engine choices do
+    /// not pay this probe.
+    ///
+    /// Only the handshake check, no tunnel: the caller is the app's copy of
+    /// this class (Kit sources are compiled into the app and the runner
+    /// separately), and a tunnel opened there would be a second session
+    /// nobody uses. The runner dials its own when it needs one.
+    func probeTunnel() -> Bool {
+        queue.sync {
+            guard FileManager.default.fileExists(atPath: Self.pairingPath()) else { return false }
+            return Self.tunnelProbe().host != nil
+        }
+    }
+
+    /// Establish tunnel + RSD + HID client + media-stream gate, reusing what's
+    /// alive. Anything that fails tears the session down and starts the cooldown.
+    private func ensureSession() -> Bool {
+        guard !serviceStopped else {
+            lastFailure = "service stopped"
+            return false
+        }
+        if hid != nil { return true }
+        guard ensureTunnel() else { return false }
 
         var newHid: OpaquePointer?
+        // An update or force-quit can leave this host's previous media stream
+        // registered in iOS. Clear it before interpreting capture state.
+        if let error = display_gate_clear_stale_rsd(adapter, handshake) {
+            Self.onDebug?("stale display cleanup unavailable: \(errorMessage(error))")
+        }
         if let err = hid_indigo_connect_rsd(adapter, handshake, &newHid) {
             let message = errorMessage(err)
             Self.log.info("CoreDeviceInput: hid connect failed: \(message)")
@@ -378,10 +878,45 @@ final class CoreDeviceInput {
         hid = newHid
         lastFailure = nil
         lastSessionActivity = Date()
-        Self.onDebug?("coredevice session up via \(host)")
         Self.log.info("CoreDeviceInput: session up (tunnel → RSD → indigo)")
         Self.onSessionRecovered?()
         return true
+    }
+
+    static let blockedMessage = "camera or microphone in use — input blocked by iOS; press Home on the phone"
+
+    /// A gate (or event) refusal that means a camera or microphone is in use.
+    private static func isCaptureBlock(_ message: String) -> Bool {
+        message.contains("9022") || message.contains("microphone or camera is currently in use")
+            || message.contains("32005") || message.contains("system audio capture")
+    }
+
+    private func setBlocked(_ blocked: Bool) {
+        guard blocked != (blockedSince != nil) else { return }
+        blockedSince = blocked ? Date() : nil
+        blockPoll?.cancel()
+        blockPoll = nil
+        Self.onDebug?(blocked ? "input blocked: a camera or microphone is in use" : "input unblocked")
+        Self.onInputBlocked?(blocked)
+        if blocked { scheduleBlockPoll() }
+    }
+
+    /// While blocked, look again every few seconds (one gate request, nothing
+    /// else) so input comes back by itself once the camera or microphone is let go.
+    private func scheduleBlockPoll() {
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.blockedSince != nil else { return }
+            guard self.adapter != nil, self.hid != nil else { self.setBlocked(false); return }
+            if self.ensureGate() {
+                // The gate is back: let it idle out unless somebody watches.
+                self.scheduleGateIdle()
+                Self.onSessionRecovered?()
+            } else if self.blockedSince != nil {
+                self.scheduleBlockPoll()
+            }
+        }
+        blockPoll = item
+        queue.asyncAfter(deadline: .now() + Self.blockPollInterval, execute: item)
     }
 
     /// Open the displayservice media stream that authenticates HID events.
@@ -392,11 +927,19 @@ final class CoreDeviceInput {
         if let err = display_gate_start_rsd(adapter, handshake, 1, &newGate) {
             let message = errorMessage(err)
             Self.log.info("CoreDeviceInput: media gate failed: \(message)")
+            if Self.isCaptureBlock(message) {
+                // Not a broken session: keep the tunnel (and the accessibility
+                // tree on it), no cooldown, retry cheaply.
+                lastFailure = "gate: " + Self.blockedMessage
+                setBlocked(true)
+                return false
+            }
             lastFailure = "gate: " + message
             teardownAll(cooldown: true)
             return false
         }
         gate = newGate
+        if blockedSince != nil { setBlocked(false) }
         if let newGate { startReader(newGate) }
         return true
     }
@@ -408,10 +951,15 @@ final class CoreDeviceInput {
         gateWorkItem?.cancel()
         guard !displayWanted else { return }
         let item = DispatchWorkItem { [weak self] in
-            self?.closeGate()
+            guard let self else { return }
+            if self.liveTouch != nil || !self.heldButtons.isEmpty {
+                self.scheduleGateIdle()
+                return
+            }
+            self.closeGate()
         }
         gateWorkItem = item
-        queue.asyncAfter(deadline: .now() + Self.gateIdle, execute: item)
+        queue.asyncAfter(deadline: .now() + (displayYielded ? 0.5 : Self.gateIdle), execute: item)
     }
 
     private func closeGate() {
@@ -425,19 +973,6 @@ final class CoreDeviceInput {
         Self.onDisplayStopped?()
     }
 
-    /// The media stream went silent while someone watched: the gate's
-    /// displayservice stream is dead even though the session and input still
-    /// answer. Close it — onDisplayStopped moves viewers to screenshots —
-    /// and start a fresh one; its first frames prove the stream before
-    /// ScreenStream flips the lanes native again.
-    func recycleGate() {
-        queue.sync {
-            guard gate != nil else { return }
-            closeGate()
-            _ = ensureGate()
-        }
-    }
-
     // MARK: - Display reader
 
     /// Read the gate's video socket on its own thread until stopped. The HID
@@ -447,6 +982,8 @@ final class CoreDeviceInput {
         sentConfig = false
         readerLock.lock()
         readerStop = false
+        readerAlive = false
+        readerKeyWanted = true
         readerLock.unlock()
         let done = DispatchSemaphore(value: 0)
         readerDone = done
@@ -476,11 +1013,32 @@ final class CoreDeviceInput {
     }
 
     private func readLoop(_ gate: OpaquePointer) {
-        var buffer = Data()
+        defer {
+            readerLock.lock()
+            readerAlive = false
+            readerLock.unlock()
+        }
+        var frameBase: UInt64?
         while !readerStopped() {
             var data: UnsafeMutablePointer<UInt8>?
             var length: UInt = 0
-            let error = display_gate_read_rsd(gate, 200, &data, &length)
+            var timestamp: UInt64 = 0
+            let error = display_gate_read_frame_rsd(gate, 200, &data, &length, &timestamp)
+            readerLock.lock()
+            readerAlive = display_gate_stream_alive_rsd(gate)
+            let wantsKey = readerKeyWanted
+            readerLock.unlock()
+            if wantsKey {
+                let port = display_gate_video_source_port_rsd(gate)
+                if port > 0 {
+                    readerLock.lock()
+                    readerKeyWanted = false
+                    readerLock.unlock()
+                    if let error = display_gate_request_keyframe_rsd(gate, port) {
+                        Self.onDebug?("keyframe request failed: \(errorMessage(error))")
+                    }
+                }
+            }
             if let error {
                 let message = errorMessage(error)
                 Self.log.info("CoreDeviceInput: display read failed: \(message)")
@@ -489,41 +1047,16 @@ final class CoreDeviceInput {
                 break
             }
             guard let data, length > 0 else { continue }
-            buffer.append(data, count: Int(length))
+            let frame = Data(bytes: data, count: Int(length))
             idevice_bytes_free(data, length)
-            while let unit = nextAccessUnit(&buffer) {
-                deliver(unit, gate: gate)
-            }
+            if frameBase == nil { frameBase = UInt64(CACurrentMediaTime() * 1_000_000) }
+            deliver(frame, gate: gate, micros: (frameBase ?? 0) + timestamp)
         }
-    }
-
-    /// Everything up to the next access-unit delimiter (the AUD the
-    /// depacketizer inserts between frames), or nil while incomplete.
-    private func nextAccessUnit(_ buffer: inout Data) -> Data? {
-        let bytes = [UInt8](buffer)
-        var starts: [Int] = []
-        var i = 0
-        while i + 3 <= bytes.count {
-            if bytes[i] == 0, bytes[i + 1] == 0, bytes[i + 2] == 1,
-               i + 5 < bytes.count, bytes[i + 3] == 0x46, bytes[i + 4] == 0x01 {
-                starts.append(i)
-                i += 5
-            } else {
-                i += 1
-            }
-        }
-        let cut: Int
-        if starts.count >= 2 { cut = starts[1] }
-        else if starts.count == 1, starts[0] > 0 { cut = starts[0] }
-        else { return nil }
-        let unit = Data(buffer.prefix(cut))
-        buffer.removeFirst(cut)
-        return unit
     }
 
     /// Hand one access unit over as AVCC. The decoder configuration carries
     /// the parameter sets, so they and the AUD stay out of the sample.
-    private func deliver(_ annexB: Data, gate: OpaquePointer) {
+    private func deliver(_ annexB: Data, gate: OpaquePointer, micros: UInt64) {
         if !sentConfig {
             var sets: UnsafeMutablePointer<UInt8>?
             var setsLength: UInt = 0
@@ -564,12 +1097,21 @@ final class CoreDeviceInput {
             if type <= 31, type >= 16 { keyframe = true }
         }
         guard !out.isEmpty else { return }
-        Self.onDisplayFrame?(out, keyframe, UInt64(CACurrentMediaTime() * 1_000_000))
+        Self.onDisplayFrame?(out, keyframe, micros)
     }
 
     private func teardownAll(cooldown: Bool) {
         if hid != nil { lastSessionActivity = Date() }
+        // The HID connection is what held them; with it gone there is
+        // nothing left to release.
+        heldButtons.removeAll()
+        holdWatchdog?.cancel()
+        holdWatchdog = nil
+        liveTouch = nil
+        touchWatchdog?.cancel()
+        touchWatchdog = nil
         closeGate()
+        setBlocked(false)
         if let hid { hid_indigo_free(hid) }
         hid = nil
         if let handshake { rsd_handshake_free(handshake) }
@@ -609,6 +1151,27 @@ final class CoreDeviceInput {
               path.usesInterfaceType(.other) else { return nil }
         return "cellular blocks the LocalDevVPN loopback — turn cellular data off, "
              + "wait for the tunnel to answer, then turn it back on"
+    }
+
+    /// The interfaces the system would use right now and whether it counts
+    /// the path as expensive, for the log line next to a probe: the record
+    /// of which network situations the loopback answers in.
+    private func pathSummary() -> String {
+        guard let path = lastPath else { return "unknown path" }
+        let interfaces = path.availableInterfaces.map { "\($0.name)/\(Self.typeName($0.type))" }
+        return "[" + interfaces.joined(separator: " ") + "]"
+            + (path.isExpensive ? " expensive" : "")
+            + (path.isConstrained ? " constrained" : "")
+    }
+
+    private static func typeName(_ type: NWInterface.InterfaceType) -> String {
+        switch type {
+        case .wifi: return "wifi"
+        case .cellular: return "cellular"
+        case .wiredEthernet: return "wired"
+        case .loopback: return "loopback"
+        default: return "other"
+        }
     }
 
     /// Where this device's `remoted` answers, or the reasons it didn't.
@@ -702,11 +1265,16 @@ final class CoreDeviceInput {
         let state: String
         let input: String
         let reason: String?
+        var cellularBlocked = false
+        var cellularOnly = false
     }
+
+    func dial() -> Status { status() }
 
     private static let log = Logger(subsystem: "top.ebato.loopctrl", category: "coredevice-input")
     static var onDisplayFrame: ((Data, Bool, UInt64) -> Void)?
     static var onDisplayConfig: ((Data) -> Void)?
+    func probeTunnel() -> Bool { false }
     /// Diagnostics for the runner's log (the app's own os_log doesn't reach
     /// the RPC logs view).
     static var onDebug: ((String) -> Void)?
@@ -717,15 +1285,28 @@ final class CoreDeviceInput {
     /// screenshots can go native again.
     static var onSessionRecovered: (() -> Void)?
 
+    var displayIsOpen: Bool { false }
+    var displayIsAlive: Bool { false }
+    func setDisplayYielded(_ yielded: Bool) {}
     func startDisplay() -> Bool { false }
     func stopDisplay() {}
+    func stopDisplayNow() {}
+    func shutdown() {}
+    func setServiceStopped(_ stopped: Bool) {}
+    func heldHandles() -> String? { nil }
+    static var onInputBlocked: ((Bool) -> Void)?
+    var inputBlocked: Bool { false }
     func requestKeyframe() {}
-    func recycleGate() {}
     func tap(x: Double, y: Double, width: Double, height: Double) -> Bool { false }
+    enum TouchResult { case sent, noTouch, unavailable }
+    func touchBegin(x: Double, y: Double, width: Double, height: Double) -> TouchResult { .unavailable }
+    func touchMove(x: Double, y: Double) -> TouchResult { .unavailable }
+    func touchEnd(x: Double?, y: Double?, nudge: Bool) -> TouchResult { .unavailable }
     func drag(fromX: Double, fromY: Double, toX: Double, toY: Double,
               width: Double, height: Double, duration: Double) -> Bool { false }
     func hold(x: Double, y: Double, width: Double, height: Double, duration: Double) -> Bool { false }
     func button(usagePage: UInt64, usage: UInt64, holdMs: Int) -> Bool { false }
+    func buttonEvent(usagePage: UInt64, usage: UInt64, down: Bool) -> Bool { false }
     func key(usage: UInt64) -> Bool { false }
     var usable: Bool { false }
     func status() -> Status {
@@ -734,3 +1315,96 @@ final class CoreDeviceInput {
 }
 
 #endif
+
+extension CoreDeviceInput.Status {
+    /// The shape `device_info.coredevice` and the `coredevice` RPC share.
+    var json: [String: JSONValue] {
+        var out: [String: JSONValue] = ["state": .string(state), "input": .string(input)]
+        if let reason { out["reason"] = .string(reason) }
+        if cellularBlocked { out["cellular_blocked"] = .bool(true) }
+        if cellularOnly { out["cellular_only"] = .bool(true) }
+        return out
+    }
+}
+
+extension CoreDeviceInput {
+    /// Close every CoreDevice handle this process holds (accessibility,
+    /// orientation, screen capture, pasteboard, keyboard, then the input
+    /// session and its tunnel). Idempotent; safe from any thread but main-thread
+    /// callers should expect up to a second for the display reader to stop.
+    static func releaseAll() {
+        CoreDeviceAX.shared.close()
+        CoreDeviceOrientation.shared.close()
+        CoreDeviceScreenshot.shared.close()
+        CoreDevicePasteboard.shared.close()
+        CoreDeviceKeyboard.shared.close()
+        CoreDeviceInput.shared.shutdown()
+    }
+
+    // MARK: - Service stop
+
+    private static let stopLock = NSLock()
+    private static var stopWatchdog: DispatchSourceTimer?
+    private static let stopQueue = DispatchQueue(label: "loopctrl.coredevice-stop", qos: .userInitiated)
+    /// How often a stopped service checks that nothing re-opened the session.
+    private static let stopWatchdogInterval: TimeInterval = 5
+
+    /// The service stopped, for whatever reason (Stop, a failed listener,
+    /// the app leaving or ending): refuse new sessions, close every handle,
+    /// and keep checking that none comes back while it stays stopped.
+    /// Idempotent and safe from any thread; the teardown runs on its own
+    /// queue so a main-thread caller does not wait on the display reader.
+    static func stopService(_ reason: String) {
+        shared.setServiceStopped(true)
+        stopQueue.async {
+            let before = shared.heldHandles()
+            releaseAll()
+            let after = shared.heldHandles()
+            onDebug?("coredevice stop (\(reason)): held [\(before ?? "nothing")] → "
+                     + (after.map { "⚠️ still held [\($0)]" } ?? "released"))
+        }
+        stopLock.lock()
+        defer { stopLock.unlock() }
+        guard stopWatchdog == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: stopQueue)
+        timer.schedule(deadline: .now() + stopWatchdogInterval, repeating: stopWatchdogInterval)
+        timer.setEventHandler {
+            guard let held = shared.heldHandles() else { return }
+            onDebug?("⚠️ coredevice leak: service stopped but [\(held)] still held — releasing")
+            releaseAll()
+            onDebug?("coredevice leak watchdog: " + (shared.heldHandles().map { "⚠️ still held [\($0)]" } ?? "released"))
+        }
+        timer.resume()
+        stopWatchdog = timer
+    }
+
+    /// LoopCtrl left the foreground. A stopped service must not go into
+    /// suspension holding a session (the watchdog cannot run there), so it
+    /// is released now; a running one keeps it, and the log says what.
+    static func enteredBackground() {
+        stopLock.lock()
+        let stopped = stopWatchdog != nil
+        stopLock.unlock()
+        stopQueue.async {
+            let held = shared.heldHandles()
+            guard stopped else {
+                onDebug?("coredevice: background with the service running — holding [\(held ?? "nothing")]")
+                return
+            }
+            guard let held else { return }
+            onDebug?("⚠️ coredevice leak: background while stopped with [\(held)] — releasing")
+            releaseAll()
+        }
+    }
+
+    /// The service is serving again: sessions may be dialled.
+    static func resumeService() {
+        stopLock.lock()
+        let wasStopped = stopWatchdog != nil
+        stopWatchdog?.cancel()
+        stopWatchdog = nil
+        stopLock.unlock()
+        shared.setServiceStopped(false)
+        if wasStopped { onDebug?("coredevice: service running — sessions allowed again") }
+    }
+}

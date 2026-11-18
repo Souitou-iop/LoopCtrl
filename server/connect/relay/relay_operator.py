@@ -33,7 +33,7 @@ import urllib.request
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "cli"))
 from loopctrl_rpc import (  # noqa: E402
     LABEL_ENC_REQ, LABEL_ENC_RESP, LABEL_MAC, LABEL_PAIR, LABEL_WRAP,
-    _X25519_BASE, _hmac, _keystream_xor, _x25519,
+    _X25519_BASE, _add_cloudflare_access, _hmac, _keystream_xor, _x25519,
 )
 
 STORE = os.path.expanduser("~/.loopctrl/relay_operator.json")
@@ -80,6 +80,7 @@ def _request(method: str, url: str, body: dict | bytes | None = None, timeout: f
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    _add_cloudflare_access(req)
     try:
         with _OPENER.open(req, timeout=timeout) as resp:
             return resp.status, resp.read()

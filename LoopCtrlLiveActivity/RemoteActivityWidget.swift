@@ -60,7 +60,7 @@ struct RemoteActivityWidget: Widget {
                     Image(systemName: state.symbol)
                         .font(.title2)
                         .foregroundStyle(state.tint)
-                        .padding(.leading, 4)
+                        .padding(.leading, 8)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     if let since = state.since {
@@ -68,7 +68,12 @@ struct RemoteActivityWidget: Widget {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.trailing)
-                            .frame(maxWidth: 64)
+                            .lineLimit(1)
+                            // .timer text offers all the width it is given, which
+                            // pushes its tail under the island's corner; a fixed
+                            // slot (wide enough for 1:23:45) keeps it inside.
+                            .frame(width: 56, alignment: .trailing)
+                            .padding(.trailing, 8)
                     }
                 }
                 DynamicIslandExpandedRegion(.center) {

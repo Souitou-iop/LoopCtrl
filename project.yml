@@ -22,11 +22,16 @@ targets:
     sources:
       - path: LoopCtrlApp
         excludes:
-          - AllInOne-Info.plist
+          - Resources/DeviceChrome
       - path: LoopCtrlKit
       # Shared with the runner: one string table for both processes, so a phrase
       # the user sees in a notification matches the one in the app.
       - path: LoopCtrlUITests/Localized.swift
+      # Device Hub chrome renders, generated locally by
+      # Scripts/build-device-chrome.sh; kept out of git.
+      - path: LoopCtrlApp/Resources/DeviceChrome
+        type: folder
+        buildPhase: resources
 
     dependencies:
       # idevice (MIT) — the lockdown/RSD/image-mounter client that does the
@@ -34,9 +39,26 @@ targets:
       # Scripts/build-idevice.sh with Patches/idevice applied, not committed.
       - framework: Frameworks/IDevice.xcframework
         embed: false
+      # The runner is not a separate app any more: the test bundle rides in
+      # PlugIns/ and InProcessRunner dlopens XCTest after the DDI mount.
+      - target: LoopCtrlUITests
+        embed: true
+        codeSign: true
+        copy:
+          destination: plugins
+      # The remote-control Live Activity (docs/remote-control.md, "Control").
+      - target: LoopCtrlLiveActivity
+        embed: true
+        codeSign: true
+      # The system broadcast (docs/remote-control.md, "System broadcast").
+      - target: LoopCtrlBroadcast
+        embed: true
+        codeSign: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "$(LOOPCTRL_BUNDLE_PREFIX).loopctrl"
+        PRODUCT_NAME: LoopCtrl
+        INFOPLIST_KEY_CFBundleDisplayName: LoopCtrl
         GENERATE_INFOPLIST_FILE: YES
         MARKETING_VERSION: "0.3.4"
         CURRENT_PROJECT_VERSION: 1
@@ -54,56 +76,6 @@ targets:
         # would break the Start button and the StikDebug shortcut.
         INFOPLIST_FILE: LoopCtrlApp/Info.plist
         INFOPLIST_KEY_NSCameraUsageDescription: "LoopCtrl uses the camera only to scan a remote service connection invite (QR code)."
-
-  # SPIKE (docs/runner-merge-spike.md): LoopCtrl and the runner as ONE app. The
-  # main executable is LoopCtrl's own, so it launches with no DDI; the test bundle
-  # rides along in PlugIns/ and InProcessRunner dlopens XCTest after the mount.
-  LoopCtrlAllInOne:
-    type: application
-    platform: iOS
-    sources:
-      - path: LoopCtrlApp
-        excludes:
-          - Info.plist
-          - AllInOne-Info.plist
-      - path: LoopCtrlKit
-      - path: LoopCtrlUITests/Localized.swift
-    dependencies:
-      - framework: Frameworks/IDevice.xcframework
-        embed: false
-      - target: LoopCtrlUITests
-        embed: true
-        codeSign: true
-        copy:
-          destination: plugins
-      # The remote-control Live Activity (docs/remote-control.md, "Control").
-      - target: LoopCtrlLiveActivity
-        embed: true
-        codeSign: true
-      # The system broadcast (docs/remote-control.md, "System broadcast").
-      - target: LoopCtrlBroadcast
-        embed: true
-        codeSign: true
-    settings:
-      base:
-        # Its own product name: the LoopCtrl target still gets built (the UI test
-        # target depends on it), and two LoopCtrl.app outputs collide.
-        PRODUCT_NAME: LoopCtrlAllInOne
-        INFOPLIST_KEY_CFBundleDisplayName: "$(LOOPCTRL_DISPLAY_NAME)"
-        PRODUCT_BUNDLE_IDENTIFIER: "$(LOOPCTRL_BUNDLE_PREFIX).loopctrl$(LOOPCTRL_BUNDLE_SUFFIX)"
-        GENERATE_INFOPLIST_FILE: YES
-        MARKETING_VERSION: "0.3.4"
-        CURRENT_PROJECT_VERSION: 1
-        CODE_SIGN_STYLE: Automatic
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
-        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: YES
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
-        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "LoopCtrl pairs with this device from Settings, reaches its debug service through LocalDevVPN or Shadowrocket to mount the Developer Disk Image, and serves the automation API on your network."
-        INFOPLIST_FILE: LoopCtrlApp/AllInOne-Info.plist
-        INFOPLIST_KEY_NSCameraUsageDescription: "LoopCtrl uses the camera only to scan a remote service connection invite (QR code)."
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) LOOPCTRL_ALL_IN_ONE"
         # XCTRunner's own LC_RPATHs. Nothing is linked through them at launch
         # (the app does not link XCTest), so a missing DDI costs nothing; they
         # resolve the test bundle's @rpath/XCTest.framework and
@@ -138,7 +110,6 @@ targets:
       # The Live Activity's state, which the runner starts and updates.
       - path: LoopCtrlLiveActivity/RemoteActivityAttributes.swift
     dependencies:
-      - target: LoopCtrl
       # The CoreDevice input backend (LoopCtrlKit/CoreDeviceInput.swift) calls
       # the idevice FFI directly: tunnel → RSD → Indigo HID + displayservice
       # gate, the DeviceHub path. Same framework the app links.
@@ -156,29 +127,13 @@ targets:
         # unreachable — skipped on cellular).
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "LoopCtrl needs local network access to serve the automation API on your LAN."
         TEST_HOST: ""
-    postBuildScripts:
-      - name: "Strip unnecessary XCTest frameworks"
-        script: |
-          RUNNER_APP="${BUILT_PRODUCTS_DIR}/LoopCtrlUITests-Runner.app"
-          echo "🔧 Stripping XCTest frameworks from Runner.app..."
-          rm -rf "${RUNNER_APP}/Frameworks/XCTAutomationSupport.framework"
-          rm -rf "${RUNNER_APP}/Frameworks/XCTest.framework"
-          rm -rf "${RUNNER_APP}/Frameworks/XCTestCore.framework"
-          rm -rf "${RUNNER_APP}/Frameworks/XCTestSupport.framework"
-          rm -rf "${RUNNER_APP}/Frameworks/XCUIAutomation.framework"
-          rm -rf "${RUNNER_APP}/Frameworks/XCUnit.framework"
-          rm -rf "${RUNNER_APP}/Frameworks/Testing.framework"
-          rm -f  "${RUNNER_APP}/Frameworks/libXCTestSwiftSupport.dylib"
-          rmdir  "${RUNNER_APP}/Frameworks" 2>/dev/null || true
-          echo "✅ Frameworks stripped"
-
   # The remote-control Live Activity: who is watching and operating, with
   # Pause / Resume, on the Lock Screen and in the Dynamic Island. Embedded in
-  # the all-in-one app only: there the runner shares the app's process, which
-  # is what may start a Live Activity and what the buttons' intents run in.
+  # the app: the runner shares its process, which is what may start a Live
+  # Activity and what the buttons' intents run in.
   # The system broadcast: iOS hands it the screen as it is drawn, and it
   # passes the encoded frames to the runner over loopback. Embedded in the
-  # all-in-one app only, where the switch that turns it on lives.
+  # app, where the switch that turns it on lives.
   LoopCtrlBroadcast:
     type: app-extension
     platform: iOS
@@ -190,12 +145,13 @@ targets:
     dependencies:
       - sdk: ReplayKit.framework
       - sdk: VideoToolbox.framework
+      - sdk: AVFoundation.framework
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: "$(LOOPCTRL_BUNDLE_PREFIX).loopctrl$(LOOPCTRL_BUNDLE_SUFFIX).broadcast"
+        PRODUCT_BUNDLE_IDENTIFIER: "$(LOOPCTRL_BUNDLE_PREFIX).loopctrl.broadcast"
         INFOPLIST_FILE: LoopCtrlBroadcast/Info.plist
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: "$(LOOPCTRL_DISPLAY_NAME)"
+        INFOPLIST_KEY_CFBundleDisplayName: LoopCtrl
         MARKETING_VERSION: "0.3.4"
         CURRENT_PROJECT_VERSION: 1
         CODE_SIGN_STYLE: Automatic
@@ -213,10 +169,10 @@ targets:
       - path: LoopCtrlApp/LiveActivity/RemoteActivityIntents.swift
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: "$(LOOPCTRL_BUNDLE_PREFIX).loopctrl$(LOOPCTRL_BUNDLE_SUFFIX).live"
+        PRODUCT_BUNDLE_IDENTIFIER: "$(LOOPCTRL_BUNDLE_PREFIX).loopctrl.live"
         INFOPLIST_FILE: LoopCtrlLiveActivity/Info.plist
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: "$(LOOPCTRL_DISPLAY_NAME)"
+        INFOPLIST_KEY_CFBundleDisplayName: LoopCtrl
         MARKETING_VERSION: "0.3.4"
         CURRENT_PROJECT_VERSION: 1
         CODE_SIGN_STYLE: Automatic
@@ -259,25 +215,10 @@ targets:
         DEVELOPMENT_TEAM: ""
 
 schemes:
-  LoopCtrlAllInOne:
-    build:
-      targets:
-        LoopCtrlAllInOne: all
   LoopCtrl:
     build:
       targets:
         LoopCtrl: all
-        LoopCtrlUITests: [test]
-    test:
-      targets:
-        - LoopCtrlUITests
-      testPlans: []
-      # testStartServer is one test that runs for hours and always ends killed,
-      # i.e. "failed" — so XCTest's default screen recording (30fps H.264 in
-      # testmanagerd's tmp, kept on failure) piled up as tens of GB of "System
-      # Data" on the phone. The server takes its own frames; record nothing.
-      preferredScreenCaptureFormat: screenshots
-      captureScreenshotsAutomatically: false
   LoopCtrlKitTests:
     build:
       targets:

@@ -5,6 +5,7 @@ struct ActionCommand {
     var x: Double?
     var y: Double?
     var direction: String?
+    var orientation: String?
     var action: String?
     var seconds: Double?
     var distance: Double?
@@ -40,6 +41,8 @@ struct ActionCommand {
     var includeOverlays: Bool?
     var visibleOnly: Bool?
     var maxChildren: Int?
+    /// AX walk budget in milliseconds (`ax_probe`).
+    var budgetMS: Int?
     // screenshot encoding
     var format: String?
     var quality: Double?
@@ -47,6 +50,7 @@ struct ActionCommand {
     var settle: Bool?
     var pages: Int?
     var minLength: Int?
+    var maxLength: Int?
     var fresh: Bool?
     var enhanced: Bool?
     var source: String?
@@ -57,12 +61,20 @@ struct ActionCommand {
     /// Overrides the settle quiet window for this action (0.2–3s). Expert
     /// knob: too short can miss a late-arriving navigation.
     var quietWindow: Double?
+    /// `button`: which frame button, and "down", "up" or "press".
+    var button: String?
+    var phase: String?
+    /// Which coordinate space x/y and friends are in: "display" (the portrait
+    /// panel, CoreDevice engine) or nil for the interface (what `screenshot`
+    /// shows, the default).
+    var space: String?
 
     init(method: String, params: [String: JSONValue]?) {
         self.name = method
         self.x = params?["x"]?.doubleValue
         self.y = params?["y"]?.doubleValue
         self.direction = params?["direction"]?.stringValue
+        self.orientation = params?["orientation"]?.stringValue
         self.action = params?["action"]?.stringValue
         self.seconds = params?["seconds"]?.doubleValue
         self.distance = params?["distance"]?.doubleValue
@@ -92,17 +104,22 @@ struct ActionCommand {
         self.settle = params?["settle"]?.boolValue
         self.pages = params?["pages"]?.intValue
         self.minLength = params?["min_length"]?.intValue
+        self.maxLength = params?["max_length"]?.intValue
         self.fresh = params?["fresh"]?.boolValue
         self.enhanced = params?["enhanced"]?.boolValue
         self.source = params?["source"]?.stringValue
         self.settleTimeout = params?["settle_timeout"]?.doubleValue
         self.observe = params?["observe"]?.stringValue
         self.quietWindow = params?["quiet_window"]?.doubleValue
+        self.button = params?["button"]?.stringValue ?? params?["name"]?.stringValue
+        self.phase = params?["phase"]?.stringValue
+        self.space = params?["space"]?.stringValue
 
         self.maxDepth = params?["max_depth"]?.intValue
         self.maxElements = params?["max_elements"]?.intValue
         self.visibleOnly = params?["visible_only"]?.boolValue
         self.maxChildren = params?["max_children"]?.intValue
+        self.budgetMS = params?["budget_ms"]?.intValue
         // filter can be a nested object {type,label,text} or top-level keys.
         let filter = params?["filter"]?.objectValue
         self.filterType = filter?["type"]?.stringValue ?? params?["filter_type"]?.stringValue

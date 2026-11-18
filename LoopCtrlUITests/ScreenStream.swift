@@ -107,25 +107,42 @@ final class ScreenStream {
     private var nativeKeyAt: CFTimeInterval = 0
     /// The last frame the device's own stream produced (0 = none yet). A
     /// native lane with watchers and no frames for `nativeStall` means the
-    /// stream died — LoopCtrl sends no RTCP feedback, and the device's
-    /// encoder suspends a stream left without it.
+    /// stream may have stopped. RTCP distinguishes a still picture from a
+    /// disconnected stream.
     private var nativeFrameAt: CFTimeInterval = 0
-    private var lastRecycleAt: CFTimeInterval = 0
+    /// Stay on screenshots while another capture client is active. Recovery
+    /// waits for capture to clear and for a fresh native keyframe.
+    private var nativeYielded = false
+    private var captureClearSince: CFTimeInterval = 0
+    private var nativeRecoveryAt: CFTimeInterval = 0
+    private var nextNativeRecoveryAt: CFTimeInterval = 0
     /// Silence from the device stream, with someone watching, that counts as
     /// a dead stream (the PLI keepalive makes even a static screen produce
     /// an IDR every couple of seconds, so silence is never legitimate).
     static let nativeStall: CFTimeInterval = 10
-    /// Minimum spacing between gate recycles, so a device that can't revive
-    /// doesn't get hammered.
-    static let recycleDebounce: CFTimeInterval = 30
     /// The device stream's decoder configuration, replayed to lanes that
     /// join after it was first read.
-    private var nativeConfigCache: [String: Any]?
+    fileprivate var nativeConfigCache: [String: Any]?
+    /// The device stream's format, kept for the H.264 transcode: some
+    /// browsers (including Windows installations without HEVC) cannot decode
+    /// HEVC, and the CoreDevice engine has no XCTest screenshot to fall back
+    /// to, so H.264 viewers get the device stream decoded and re-encoded here.
+    private var nativeFormat: CMFormatDescription?
+    private var h264Decoder: VTDecompressionSession?
+    private var h264DecoderGeneration = 0
+    private var h264AwaitingKeyframe = true
+    private var h264DecodeFailureLogged = false
+    private var h264DecodeFailures = 0
     private var loggedFirstNative = false
     static let heartbeatInterval: CFTimeInterval = 3
     /// The last frame came out (nearly) black: an app that hides its screen
     /// from capture (banking, payment), so viewers fall back to outlines.
     private var screenHidden = false
+    /// Consecutive black screenshot frames; one is not enough to latch.
+    private var blackFrames = 0
+    private static let blackFramesToHide = 4
+    /// Last source published to the app's home card.
+    private var publishedSource = ""
     private var pointSize: (Double, Double) = (0, 0)
     let started = CACurrentMediaTime()
     private var statsSince = CACurrentMediaTime()
@@ -152,13 +169,14 @@ final class ScreenStream {
             guard UIScreen.main.isCaptured else { return }
             self?.queue.async { self?.captureBegan() }
         }
-        NotificationCenter.default.addObserver(forName: InProcessRunnerControl.setBroadcast, object: nil, queue: nil) {
-            [weak self] note in
-            let on = note.userInfo?["on"] as? Bool ?? false
-            UserDefaults.standard.set(on, forKey: InProcessRunnerControl.broadcastKey)
-            self?.queue.async { self?.setBroadcast(on) }
+        // A turn of the device goes to every viewer as it is learned.
+        CoreDeviceOrientation.shared.onChange = { [weak self] in
+            self?.queue.async { self?.sendStateToViewers() }
         }
-        queue.async { self.setBroadcast(UserDefaults.standard.bool(forKey: InProcessRunnerControl.broadcastKey)) }
+        // The system broadcast is always taken when the user starts one
+        // (home screen row, or `system_broadcast` from a remote page).
+        queue.async { self.setBroadcast(true) }
+        UserDefaults.standard.set("capture", forKey: InProcessRunnerControl.sourceKey)
     }
 
     func log(_ message: String) {
@@ -169,10 +187,17 @@ final class ScreenStream {
     // MARK: - Viewers
 
     func add(_ connection: NWConnection, request: ScreenStreamRequest) {
+        let captured = Thread.isMainThread ? UIScreen.main.isCaptured
+            : DispatchQueue.main.sync { UIScreen.main.isCaptured }
         let id = SecureEnvelope.randomBytes(8)?.hexString ?? UUID().uuidString
         let viewer = Viewer(id: id, connection: connection, sealer: ScreenStreamSealer(pairingKey: request.key),
                             codec: request.codec, acks: request.acks)
         queue.async {
+            if captured, self.viewers.isEmpty, !CoreDeviceInput.shared.displayIsOpen {
+                self.nativeYielded = true
+                CoreDeviceInput.shared.setDisplayYielded(true)
+                self.log("screen already captured by another client — using screenshots")
+            }
             self.viewers[id] = viewer
             let lane = self.lane(for: viewer, quality: request.quality)
             viewer.lane = lane
@@ -180,13 +205,21 @@ final class ScreenStream {
             // cached configuration can then be set on the lane without
             // writing to a connection whose HELLO hasn't gone out yet.
             if lane.native {
-                if let config = self.nativeConfigCache { lane.nativeConfig(config) }
-            } else if lane.codec == .hevc, self.broadcast == nil,
-                      CoreDeviceInput.shared.startDisplay() {
+                if lane.codec == .hevc {
+                    if let config = self.nativeConfigCache { lane.nativeConfig(config) }
+                } else {
+                    self.ensureH264Decoder()
+                }
+            } else if !self.nativeYielded, self.broadcast == nil, CoreDeviceInput.shared.startDisplay() {
                 lane.native = true
                 lane.forceKeyframe = false
                 self.nativeFrameAt = CACurrentMediaTime()
-                if let config = self.nativeConfigCache { lane.nativeConfig(config) }
+                if lane.codec == .hevc {
+                    if let config = self.nativeConfigCache { lane.nativeConfig(config) }
+                } else {
+                    self.h264AwaitingKeyframe = true
+                    self.ensureH264Decoder()
+                }
             }
             lane.viewers.append(viewer)
             lane.forceKeyframe = true
@@ -230,9 +263,25 @@ final class ScreenStream {
         // One encoder serves them all: HEVC only if everyone can decode it.
         if lane.codec == .hevc && codec == .h264 {
             lane.codec = .h264
+            if lane.native {
+                self.h264AwaitingKeyframe = true
+                self.ensureH264Decoder()
+                CoreDeviceInput.shared.requestKeyframe()
+            }
             lane.restart(nil)
         }
         return lane
+    }
+
+    /// The service stopped: end every viewer's stream now, whatever the
+    /// listener's own connection bookkeeping did with its socket, so no lane
+    /// keeps asking for the device display (and with it the tunnel).
+    func closeAll(_ reason: String) {
+        queue.async {
+            guard !self.viewers.isEmpty else { return }
+            self.log("closing \(self.viewers.count) viewer(s): \(reason)")
+            for viewer in self.viewers.values { viewer.close() }
+        }
     }
 
     private func remove(_ id: String) {
@@ -249,7 +298,12 @@ final class ScreenStream {
         self.sendStateToViewers()
         Self.onViewersChange?(viewers.count)
         if !lanes.contains(where: \.native) { CoreDeviceInput.shared.stopDisplay() }
+        if !lanes.contains(where: { $0.native && $0.codec == .h264 }) { resetH264Decoder() }
         if viewers.isEmpty {
+            nativeYielded = false
+            captureClearSince = 0
+            nativeRecoveryAt = 0
+            CoreDeviceInput.shared.setDisplayYielded(false)
             pools.removeAll()
             controller?.cancel()
             controller = nil
@@ -270,6 +324,15 @@ final class ScreenStream {
         }
     }
 
+    /// The gate was refused (or came back): the viewers learn why input does
+    /// not work.
+    func inputBlockChanged() {
+        queue.async {
+            self.sendStateToViewers()
+            if !CoreDeviceInput.shared.inputBlocked { self.wake.signal() }
+        }
+    }
+
     /// Someone's action to every viewer, as it happens, for the page to draw
     /// (docs/remote-control.md, "Actions on screen"). Each page leaves out
     /// its own: it drew those already.
@@ -281,12 +344,43 @@ final class ScreenStream {
 
     private func stateFields() -> [String: JSONValue] {
         var fields = RemoteSession.shared.state()
+        // Only a source that can see it reports hidden: screenshots (draw)
+        // and the broadcast extension. The device's display stream never
+        // draws, so once any lane is native a stale latch is dropped here and
+        // nothing is reported (mixed lanes included: the source is "device").
+        if broadcast == nil, lanes.contains(where: \.native) {
+            screenHidden = false
+            blackFrames = 0
+        }
         fields["hidden"] = .bool(screenHidden)
         fields["page"] = .int(PageUpdate.servedVersion)
         let native = lanes.contains(where: \.native)
-        fields["source"] = .string(native ? "device" : (broadcast == nil ? "capture" : "broadcast"))
+        // A running broadcast drops the device stream's frames (nativeFrame),
+        // so for the app it is the source even when lanes still carry the
+        // native flag.
+        let source = broadcast != nil ? "broadcast" : native ? "device" : "capture"
+        fields["source"] = .string(source)
+        fields["input_blocked"] = .bool(CoreDeviceInput.shared.inputBlocked)
+        // The device's own orientation (the orientation service's last reply),
+        // for the page to turn the device by. Absent until it has been learned.
+        if let orientation = CoreDeviceOrientation.shared.known { fields["device_orientation"] = .string(orientation) }
+        publishSource(source)
         if let lan = Self.lanEndpoints?(), !lan.isEmpty { fields["lan"] = .array(lan.map(JSONValue.string)) }
         return fields
+    }
+
+    /// Keep the app's broadcast row honest: UIScreen.isCaptured is true for
+    /// CoreDevice/Device Hub captures too, so the row needs the stream's real
+    /// source rather than that global flag. Called wherever the state goes out,
+    /// which is every time lanes or the broadcast change.
+    private func publishSource(_ source: String) {
+        guard source != publishedSource else { return }
+        publishedSource = source
+        UserDefaults.standard.set(source, forKey: InProcessRunnerControl.sourceKey)
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: InProcessRunnerControl.stateChanged,
+                                            object: nil, userInfo: ["source": source])
+        }
     }
 
     /// The viewer has everything up to the frame stamped `micros`, and saw
@@ -313,7 +407,10 @@ final class ScreenStream {
         queue.async {
             guard !self.lanes.isEmpty else { return }
             self.log("\(reason): starting the encoders afresh")
-            for lane in self.lanes where !lane.native { lane.restart(nil) }
+            // A native H.264 lane still owns a phone-side encoder (the
+            // transcode), so iOS can invalidate it just like a screenshot
+            // encoder. Native HEVC lanes have nothing to restart.
+            for lane in self.lanes where !lane.native || lane.codec == .h264 { lane.restart(nil) }
             self.wake.signal()
         }
     }
@@ -335,37 +432,67 @@ final class ScreenStream {
                 self.log("a viewer took nothing for \(Int(Viewer.stuckAfter)) s: closing its stream")
                 viewer.close()
             }
-            // The device's encoder suspends a stream that gets no RTCP
-            // feedback, and LoopCtrl sends none of its own — the picture
-            // then freezes mid-watching even though input still works. A
-            // PLI is RTCP traffic and forces an IDR: keep asking every
-            // couple of seconds while anyone is on a native lane, waiting
-            // or not — even a static screen answers with a small IDR, so
-            // this doubles as the keepalive the stall detector below
-            // relies on.
+            // The RTP reader sends receiver feedback. Keyframes are requested
+            // only for viewers waiting to decode, avoiding periodic IDR bursts
+            // while a healthy moving picture is already being delivered.
             let now = CACurrentMediaTime()
+            if self.nativeYielded {
+                DispatchQueue.main.async {
+                    let captured = UIScreen.main.isCaptured
+                    self.queue.async { self.checkNativeRecovery(captured: captured) }
+                }
+            }
             if now - self.nativeKeyAt > 2,
-               self.lanes.contains(where: { $0.native && !$0.viewers.isEmpty }) {
+               self.lanes.contains(where: { $0.native && $0.viewers.contains(where: \.waitingForKeyframe) }) {
                 self.nativeKeyAt = now
                 CoreDeviceInput.shared.requestKeyframe()
             }
-            // PLIs can't revive everything, though (a fresh gate's RTCP
-            // port is unknown until the first packet, and some suspensions
-            // answer nothing). Watchers with no frames for `nativeStall`
-            // are looking at a dead stream: recycle the gate — the flip to
-            // screenshots keeps the picture moving, and the fresh gate's
-            // first frames flip the lanes back (delivery is the proof).
+            // Another display client can take the device's video stream.
+            // Give up our gate and keep serving screenshots. Reopening it
+            // immediately makes the two clients repeatedly take each other's
+            // stream, leaving viewers frozen between recoveries.
             if self.lanes.contains(where: { $0.native && !$0.viewers.isEmpty }),
                self.nativeFrameAt == 0 || now - self.nativeFrameAt > Self.nativeStall,
-               now - self.lastRecycleAt > Self.recycleDebounce {
-                self.lastRecycleAt = now
+               !CoreDeviceInput.shared.displayIsAlive {
                 self.nativeFrameAt = now
-                self.log("device stream silent with watchers — recycling the gate")
-                CoreDeviceInput.shared.recycleGate()
+                self.nativeYielded = true
+                self.captureClearSince = 0
+                CoreDeviceInput.shared.setDisplayYielded(true)
+                self.log("device stream silent with watchers — yielding the gate and using screenshots")
+                CoreDeviceInput.shared.stopDisplayNow()
             }
         }
         timer.resume()
         controller = timer
+    }
+
+    private func checkNativeRecovery(captured: Bool) {
+        guard nativeYielded, !viewers.isEmpty, broadcast == nil else { return }
+        let now = CACurrentMediaTime()
+        if nativeRecoveryAt > 0 {
+            if now - nativeRecoveryAt > 5 {
+                nativeRecoveryAt = 0
+                nextNativeRecoveryAt = now + 10
+                CoreDeviceInput.shared.stopDisplayNow()
+                log("native recovery produced no keyframe — keeping screenshots")
+            }
+            return
+        }
+        guard !captured, now >= nextNativeRecoveryAt else {
+            captureClearSince = 0
+            return
+        }
+        if captureClearSince == 0 { captureClearSince = now }
+        guard now - captureClearSince >= 2 else { return }
+        captureClearSince = 0
+        nativeRecoveryAt = now
+        log("other screen capture ended — probing the device display stream")
+        guard CoreDeviceInput.shared.startDisplay() else {
+            nativeRecoveryAt = 0
+            nextNativeRecoveryAt = now + 10
+            return
+        }
+        CoreDeviceInput.shared.requestKeyframe()
     }
 
     /// Every few seconds, the state again: a still screen sends no frames, and
@@ -386,6 +513,12 @@ final class ScreenStream {
     }
 
     // MARK: - System broadcast (on `queue`)
+
+    /// End a running broadcast (the extension finishes and iOS stops
+    /// recording); the listener stays up for the next one.
+    func stopBroadcast() {
+        queue.async { self.broadcast?.stop() }
+    }
 
     /// Take the extension's connections, or stop taking them (and end a
     /// broadcast that is running).
@@ -498,7 +631,7 @@ final class ScreenStream {
                     return
                 }
                 guard captured, self.broadcastOn else {
-                    self.log("system broadcast: refused a connection (\(captured ? "the switch is off" : "the screen is not being captured"))")
+                    self.log("system broadcast: refused a connection (\(captured ? "the stream is shutting down" : "the screen is not being captured"))")
                     connection.cancel()
                     return
                 }
@@ -527,6 +660,7 @@ final class ScreenStream {
         broadcast = link
         link.welcome()
         log("system broadcast started: the screen now comes from iOS")
+        resetH264Decoder()
         for lane in lanes { lane.restart(nil) }
         lastLanes = []
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -548,8 +682,32 @@ final class ScreenStream {
         broadcast = nil
         broadcastSync?.cancel()
         broadcastSync = nil
-        log("system broadcast ended: back to screenshots")
+        resetH264Decoder()
         for lane in lanes { lane.restart(nil) }
+        // `restart` clears each lane's decoder configuration. A lane on the
+        // device's own stream gets no encoder to make a new one, so without
+        // this its frames were dropped until the page gave up and rejoined
+        // (8-10 s of a frozen picture after every broadcast).
+        if lanes.contains(where: \.native), !CoreDeviceInput.shared.displayIsAlive,
+           !CoreDeviceInput.shared.startDisplay() {
+            // The display stream can't come back: screenshots, now.
+            for lane in lanes where lane.native { lane.native = false }
+        }
+        if lanes.contains(where: \.native) {
+            for lane in lanes where lane.native && lane.codec == .hevc {
+                if let config = nativeConfigCache { lane.nativeConfig(config) }
+            }
+            if lanes.contains(where: { $0.native && $0.codec == .h264 }) {
+                ensureH264Decoder()
+                h264AwaitingKeyframe = true
+            }
+            nativeFrameAt = CACurrentMediaTime()
+            nativeKeyAt = 0
+            CoreDeviceInput.shared.requestKeyframe()
+            log("system broadcast ended: back to the device display stream")
+        } else {
+            log("system broadcast ended: back to screenshots")
+        }
         if !viewers.isEmpty { startCaptureIfNeeded() }
         sendStateToViewers()
     }
@@ -615,15 +773,29 @@ final class ScreenStream {
     func nativeFrame(_ unit: Data, keyframe: Bool, micros: UInt64) {
         queue.async {
             guard self.broadcast == nil else { return }
+            if self.nativeYielded {
+                guard self.nativeRecoveryAt > 0, keyframe, self.nativeConfigCache != nil else { return }
+                self.nativeYielded = false
+                self.nativeRecoveryAt = 0
+                CoreDeviceInput.shared.setDisplayYielded(false)
+                self.log("device display recovered with a keyframe — leaving screenshot fallback")
+            }
             self.nativeFrameAt = CACurrentMediaTime()
             // Lanes fell back to screenshots earlier (a stalled stream, a
             // gate that closed): frames arriving now prove the stream is
             // producing again — go native without waiting for a rejoin.
             if !self.lanes.contains(where: \.native), self.nativeConfigCache != nil {
-                for lane in self.lanes where !lane.native && lane.codec == .hevc {
+                for lane in self.lanes where !lane.native {
                     lane.native = true
                     lane.forceKeyframe = false
-                    if let config = self.nativeConfigCache { lane.nativeConfig(config) }
+                    if lane.codec == .hevc {
+                        if let config = self.nativeConfigCache { lane.nativeConfig(config) }
+                    } else {
+                        self.ensureH264Decoder()
+                    }
+                }
+                if self.lanes.contains(where: { $0.native && $0.codec == .h264 }) {
+                    self.h264AwaitingKeyframe = true
                 }
                 self.sendStateToViewers()
             }
@@ -643,8 +815,11 @@ final class ScreenStream {
             }
             let base = UInt64(self.started * 1_000_000)
             let stamp = micros > base ? micros - base : 0
-            for lane in self.lanes where lane.native {
+            for lane in self.lanes where lane.native && lane.codec == .hevc {
                 lane.broadcastFrame(unit, keyframe: keyframe, micros: stamp)
+            }
+            if self.lanes.contains(where: { $0.native && $0.codec == .h264 }) {
+                self.decodeNativeFrame(unit, keyframe: keyframe, micros: stamp)
             }
             self.changedAt = CACurrentMediaTime()
         }
@@ -654,6 +829,7 @@ final class ScreenStream {
     /// screenshot encoders, so a viewer that was mid-stream keeps a picture.
     func displayStopped() {
         queue.async {
+            self.resetH264Decoder()
             var changed = false
             for lane in self.lanes where lane.native {
                 lane.native = false
@@ -675,17 +851,24 @@ final class ScreenStream {
     /// leave on their own once every lane is native.
     func upgradeLanes() {
         queue.async {
-            guard self.broadcast == nil else { return }
+            guard self.broadcast == nil, !self.nativeYielded else { return }
             var changed = false
-            for lane in self.lanes where !lane.native && lane.codec == .hevc {
+            for lane in self.lanes where !lane.native {
                 guard CoreDeviceInput.shared.startDisplay() else { break }
                 lane.native = true
                 lane.forceKeyframe = false
-                if let config = self.nativeConfigCache { lane.nativeConfig(config) }
+                if lane.codec == .hevc {
+                    if let config = self.nativeConfigCache { lane.nativeConfig(config) }
+                } else {
+                    self.ensureH264Decoder()
+                }
                 self.nativeFrameAt = CACurrentMediaTime()
                 changed = true
             }
             guard changed else { return }
+            if self.lanes.contains(where: { $0.native && $0.codec == .h264 }) {
+                self.h264AwaitingKeyframe = true
+            }
             CoreDeviceInput.shared.requestKeyframe()
             self.log("coredevice path recovered: lanes back on the device display stream")
             self.sendStateToViewers()
@@ -694,29 +877,193 @@ final class ScreenStream {
     }
 
     private func applyNativeConfig(_ annexB: Data) {
-        guard broadcast == nil, let format = Self.hevcFormat(annexB) else { return }
+        guard let format = Self.hevcFormat(annexB) else { return }
+        nativeFormat = format
+        resetH264Decoder()
         let dims = CMVideoFormatDescriptionGetDimensions(format)
         guard dims.width > 0, dims.height > 0,
               let atoms = CMFormatDescriptionGetExtension(
                 format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Any],
               let hvcC = atoms["hvcC"] as? Data else { return }
         // The device pads its stream up to a multiple of 16; the real screen
-        // is point size at panel scale, and the page crops the padding.
+        // is point size at panel scale, and the page crops the padding. The
+        // stream is the display framebuffer: portrait whichever way the phone
+        // or the app is turned (a landscape app arrives sideways inside it,
+        // the page turns the whole device instead), so the crop and tap
+        // space are always the portrait panel's. UIScreen in the runner stays
+        // portrait too; short/long side makes that explicit.
         let screen = DispatchQueue.main.sync {
             (Double(UIScreen.main.bounds.width), Double(UIScreen.main.bounds.height), Double(UIScreen.main.scale))
         }
-        let cropWidth = Int((screen.0 * screen.2).rounded())
-        let cropHeight = Int((screen.1 * screen.2).rounded())
+        let pointWidth = min(screen.0, screen.1)
+        let pointHeight = max(screen.0, screen.1)
+        let cropWidth = Int((pointWidth * screen.2).rounded())
+        let cropHeight = Int((pointHeight * screen.2).rounded())
         let fresh: [String: Any] = [
             "codec": ScreenStreamSealer.codecString(hvcC: hvcC),
             "width": Int(dims.width), "height": Int(dims.height),
             "crop_width": cropWidth, "crop_height": cropHeight,
-            "point_width": screen.0, "point_height": screen.1,
+            "point_width": pointWidth, "point_height": pointHeight,
             "description": hvcC.base64EncodedString(),
         ]
-        for lane in lanes where lane.native { lane.nativeConfig(fresh) }
         nativeConfigCache = fresh
+        guard broadcast == nil else { return }
+        for lane in lanes where lane.native && lane.codec == .hevc { lane.nativeConfig(fresh) }
+        if lanes.contains(where: { $0.native && $0.codec == .h264 }) {
+            ensureH264Decoder()
+            h264AwaitingKeyframe = true
+            CoreDeviceInput.shared.requestKeyframe()
+        }
         log("native display: \(dims.width)x\(dims.height) (\(hvcC.count)B hvcC), crop \(cropWidth)x\(cropHeight)")
+    }
+
+    // MARK: - H.264 from the device's HEVC stream
+
+    /// Create the HEVC decoder once the device stream's format is known.
+    /// Called on the stream queue.
+    private func ensureH264Decoder() {
+        guard h264Decoder == nil, let nativeFormat else { return }
+        var made: VTDecompressionSession?
+        let attributes: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+        ]
+        let status = VTDecompressionSessionCreate(
+            allocator: nil, formatDescription: nativeFormat,
+            decoderSpecification: nil, imageBufferAttributes: attributes as CFDictionary,
+            outputCallback: nil, decompressionSessionOut: &made)
+        guard status == noErr, let made else {
+            log("h264 transcode: HEVC decoder could not start (\(status))")
+            fallbackH264Lanes("decoder \(status)")
+            return
+        }
+        h264Decoder = made
+        h264DecoderGeneration += 1
+        h264AwaitingKeyframe = true
+        h264DecodeFailureLogged = false
+        h264DecodeFailures = 0
+        log("h264 transcode: decoding the device stream for H.264 viewers")
+    }
+
+    /// Drop the decoder with the stream it was built for. Callbacks already
+    /// in flight are ignored through `h264DecoderGeneration`.
+    private func resetH264Decoder() {
+        h264DecoderGeneration += 1
+        if let h264Decoder { VTDecompressionSessionInvalidate(h264Decoder) }
+        h264Decoder = nil
+        h264AwaitingKeyframe = true
+    }
+
+    /// No usable HEVC decode: H.264 viewers go back to screenshots, which is
+    /// what the XCTest engine has and what the CoreDevice engine cannot give
+    /// them. Better a slower picture than a permanently black one.
+    private func fallbackH264Lanes(_ reason: String) {
+        var changed = false
+        for lane in lanes where lane.native && lane.codec == .h264 {
+            lane.native = false
+            lane.forceKeyframe = true
+            lane.lastJPEG = nil
+            changed = true
+        }
+        resetH264Decoder()
+        guard changed else { return }
+        log("h264 transcode unavailable (\(reason)): H.264 lanes back on screenshots")
+        sendStateToViewers()
+        startCaptureIfNeeded()
+        wake.signal()
+    }
+
+    /// One AVCC access unit from the device's HEVC stream, decoded on the
+    /// phone. A keyframe is where a new decoder can start; until one arrives
+    /// the H.264 lane stays empty rather than showing a broken first frame.
+    private func decodeNativeFrame(_ unit: Data, keyframe: Bool, micros: UInt64) {
+        guard let format = nativeFormat, let decoder = h264Decoder else { return }
+        guard keyframe || !h264AwaitingKeyframe,
+              let sample = Self.makeSampleBuffer(unit, format: format, micros: micros) else { return }
+        if keyframe { h264AwaitingKeyframe = false }
+        let generation = h264DecoderGeneration
+        let status = VTDecompressionSessionDecodeFrame(
+            decoder, sampleBuffer: sample, flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil
+        ) { [weak self] status, _, image, _, _ in
+            guard let self else { return }
+            if status != noErr {
+                self.queue.async {
+                    guard generation == self.h264DecoderGeneration else { return }
+                    self.h264AwaitingKeyframe = true
+                    self.h264DecodeFailures += 1
+                    if self.h264DecodeFailures >= 3 {
+                        self.fallbackH264Lanes("decode \(status)")
+                        return
+                    }
+                    if !self.h264DecodeFailureLogged {
+                        self.h264DecodeFailureLogged = true
+                        self.log("h264 transcode: HEVC decode failed (\(status)); waiting for a keyframe")
+                    }
+                    CoreDeviceInput.shared.requestKeyframe()
+                }
+                return
+            }
+            guard let image else { return }
+            self.queue.async {
+                guard generation == self.h264DecoderGeneration else { return }
+                self.h264DecodeFailures = 0
+                self.encodeH264(image, micros: micros, sourceKeyframe: keyframe)
+            }
+        }
+        if status != noErr {
+            h264AwaitingKeyframe = true
+            h264DecodeFailures += 1
+            log("h264 transcode: decoder refused a frame (\(status))")
+            if h264DecodeFailures >= 3 { fallbackH264Lanes("decode \(status)") }
+        }
+    }
+
+    /// A decoded device frame into every native H.264 lane. The lane keeps
+    /// its own encoder (bitrate, keyframes and health checks stay per
+    /// viewer group); this only replaces the screenshot that used to feed it.
+    private func encodeH264(_ image: CVImageBuffer, micros: UInt64, sourceKeyframe: Bool) {
+        let sourceWidth = CVPixelBufferGetWidth(image)
+        let sourceHeight = CVPixelBufferGetHeight(image)
+        guard sourceWidth > 0, sourceHeight > 0 else { return }
+        for lane in lanes where lane.native && lane.codec == .h264 {
+            let (width, height) = ScreenStream.fit(
+                width: sourceWidth, height: sourceHeight, longSide: lane.quality.longSide)
+            let size = Size(width: width, height: height)
+            guard lane.prepare(size: size) else { continue }
+            if sourceKeyframe { lane.forceKeyframe = true }
+            lane.encode(image, micros: micros)
+        }
+    }
+
+    private static func makeSampleBuffer(_ avcc: Data, format: CMFormatDescription,
+                                         micros: UInt64) -> CMSampleBuffer? {
+        guard !avcc.isEmpty else { return nil }
+        var block: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: avcc.count,
+                blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
+                offsetToData: 0, dataLength: avcc.count, flags: 0, blockBufferOut: &block) == noErr,
+              let block else { return nil }
+        let replaced = avcc.withUnsafeBytes {
+            CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block,
+                                          offsetIntoDestination: 0, dataLength: avcc.count)
+        }
+        guard replaced == noErr else { return nil }
+        var timing = CMSampleTimingInfo(
+            duration: .invalid,
+            presentationTimeStamp: CMTime(value: CMTimeValue(micros), timescale: 1_000_000),
+            decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        let status = withUnsafePointer(to: &timing) { timingPointer in
+            var size = avcc.count
+            return withUnsafePointer(to: &size) { sizePointer in
+                CMSampleBufferCreateReady(
+                    allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
+                    sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: timingPointer,
+                    sampleSizeEntryCount: 1, sampleSizeArray: sizePointer, sampleBufferOut: &sample)
+            }
+        }
+        return status == noErr ? sample : nil
     }
 
     /// A format description from Annex-B VPS/SPS/PPS, so CoreMedia builds the
@@ -848,7 +1195,7 @@ final class ScreenStream {
             // A nudge (an action just changed the screen) captures at once.
             if wait > 0 { _ = wake.wait(timeout: .now() + wait) }
             let started = CACurrentMediaTime()
-            guard let grab, let shot = autoreleasepool(invoking: { grab(jpegQuality) }) else {
+            guard let grabber = grab, let shot = autoreleasepool(invoking: { grabber(jpegQuality) }) else {
                 misses += 1
                 if misses == 3 {
                     // Captures that overlap may be what fails on this OS:
@@ -884,8 +1231,19 @@ final class ScreenStream {
     /// behind and that hasn't encoded this picture yet. Each size is drawn
     /// once, however many lanes take it.
     private func encode(_ cg: CGImage, jpeg: Data?, scale: Double) {
-        if jpeg == nil || jpeg != lastSeenJPEG { changedAt = CACurrentMediaTime() }
+        let repeated = jpeg != nil && jpeg == lastSeenJPEG
+        if !repeated { changedAt = CACurrentMediaTime() }
         lastSeenJPEG = jpeg
+        // A still black screen is skipped by every lane below, so draw() sees
+        // it once; the repeats of that same picture count toward the latch.
+        if repeated, blackFrames > 0, blackFrames < Self.blackFramesToHide, broadcast == nil {
+            blackFrames += 1
+            if blackFrames >= Self.blackFramesToHide, !screenHidden {
+                screenHidden = true
+                log("screen hidden from capture (black frame): viewers show outlines")
+                sendStateToViewers()
+            }
+        }
         // A capture that was under way when the broadcast took over.
         if RemoteSession.shared.paused || broadcast != nil { return }
         // Screenshots are in pixels; taps are in points.
@@ -900,7 +1258,7 @@ final class ScreenStream {
             guard lane.prepare(size: size) else { continue }
             if drawn[size] == nil {
                 let convertStart = CACurrentMediaTime()
-                drawn[size] = draw(cg, size: size)
+                drawn[size] = draw(cg, size: size, trusted: jpeg != nil)
                 convertTime += CACurrentMediaTime() - convertStart
             }
             guard let buffer = drawn[size] else { continue }
@@ -910,7 +1268,10 @@ final class ScreenStream {
         logStats()
     }
 
-    private func draw(_ cg: CGImage, size: Size) -> CVPixelBuffer? {
+    /// `trusted`: the frame came from the fast JPEG capture. The bitmap
+    /// fallbacks (jpeg nil) may be black because capture itself is failing,
+    /// so they never latch "hidden"; they only clear it when they show picture.
+    private func draw(_ cg: CGImage, size: Size, trusted: Bool) -> CVPixelBuffer? {
         if pools[size] == nil {
             let attrs: [CFString: Any] = [
                 kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
@@ -937,14 +1298,21 @@ final class ScreenStream {
             context.draw(cg, in: CGRect(x: 0, y: 0, width: size.width, height: size.height))
             return true
         }()
-        let hidden = ok && Self.nearlyBlack(buffer)
+        let black = ok && Self.nearlyBlack(buffer)
         CVPixelBufferUnlockBaseAddress(buffer, [])
         guard ok else { return nil }
+        var hidden = screenHidden
+        if !black {
+            blackFrames = 0
+            hidden = false
+        } else if trusted {
+            blackFrames += 1
+            if blackFrames >= Self.blackFramesToHide { hidden = true }
+        }
         if hidden != screenHidden {
             screenHidden = hidden
             log(hidden ? "screen hidden from capture (black frame): viewers show outlines" : "screen visible again")
-            let state = stateFields()
-            for viewer in viewers.values { viewer.sendState(state) }
+            sendStateToViewers()
         }
         return buffer
     }
@@ -969,8 +1337,10 @@ final class ScreenStream {
         guard !hevcUnavailable else { return }
         hevcUnavailable = true
         for lane in lanes where lane.codec == .hevc {
+            // A native lane gets HEVC from the device, not from an encoder
+            // this phone had to make; leave it alone.
+            if lane.native { continue }
             lane.codec = .h264
-            lane.native = false
             lane.restart(nil)
         }
         if !lanes.contains(where: \.native) { CoreDeviceInput.shared.stopDisplay() }
@@ -1112,6 +1482,12 @@ private final class Lane {
             kVTCompressionPropertyKey_ExpectedFrameRate: quality.fps,
             kVTCompressionPropertyKey_MaxKeyFrameInterval: Int(quality.fps * 4),
             kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 4,
+            // The H.264 transcode feeds the device's full-size frames to an
+            // encoder built at this quality's size; VideoToolbox scales them
+            // on the way in. Screenshot lanes already match, so this is 1:1.
+            kVTCompressionPropertyKey_PixelTransferProperties: [
+                kVTPixelTransferPropertyKey_ScalingMode: kVTScalingMode_Normal,
+            ] as CFDictionary,
         ]
         for (key, value) in props {
             VTSessionSetProperty(made, key: key, value: value as CFTypeRef)
@@ -1278,12 +1654,33 @@ private final class Lane {
         }
         let dims = CMVideoFormatDescriptionGetDimensions(format)
         let points = stream.currentPointSize
-        return [
+        var out: [String: Any] = [
             "codec": codecString,
             "width": Int(dims.width), "height": Int(dims.height),
             "point_width": points.0, "point_height": points.1,
             "description": description.base64EncodedString(),
         ]
+        // A transcoded H.264 lane carries the same padded device framebuffer
+        // as the HEVC lanes. Reuse the device stream's point/crop space so
+        // the page crops the padding and maps taps exactly as it does there.
+        if native, let device = stream.nativeConfigCache {
+            for key in ["point_width", "point_height"] {
+                if let value = device[key] { out[key] = value }
+            }
+            // The encoder may have scaled the frame down to the quality's
+            // long side, so the crop has to follow the same ratio.
+            let deviceWidth = device["width"] as? Int ?? Int(dims.width)
+            let deviceHeight = device["height"] as? Int ?? Int(dims.height)
+            let scaleX = Double(dims.width) / Double(max(deviceWidth, 1))
+            let scaleY = Double(dims.height) / Double(max(deviceHeight, 1))
+            if let crop = device["crop_width"] as? Int {
+                out["crop_width"] = max(1, min(Int(dims.width), Int((Double(crop) * scaleX).rounded())))
+            }
+            if let crop = device["crop_height"] as? Int {
+                out["crop_height"] = max(1, min(Int(dims.height), Int((Double(crop) * scaleY).rounded())))
+            }
+        }
+        return out
     }
 
     private static func isKeyframe(_ sample: CMSampleBuffer) -> Bool {

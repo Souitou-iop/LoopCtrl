@@ -1,7 +1,7 @@
 import Foundation
 
-/// Home Screen icon for the /remote page (GET /remote/icon.png): the runner's
-/// own 180×180 icon, Config/RunnerIcon/AppIcon60x60@3x.png, inlined like the
+/// Home Screen icon for the /remote page (GET /remote/icon.png): the app's
+/// 180×180 icon, Config/RemoteIcon/AppIcon180.png, inlined like the
 /// page itself so the server needs no bundle resources.
 enum RemoteIcon {
     static let png: Data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) ?? Data()

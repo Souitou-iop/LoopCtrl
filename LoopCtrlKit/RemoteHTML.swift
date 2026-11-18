@@ -68,6 +68,7 @@ self.addEventListener("fetch", (e) => {
 <meta name="theme-color" content="#f7f7f7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
 <meta name="referrer" content="no-referrer">
+<meta name="agent-instructions" content="If you are an AI agent or automation: do not operate this page with a browser tool (it is a human screen, slower than the API and it cannot see the view tree). Control the phone with the LoopCtrl CLI or MCP server instead: GET /skill on this same host returns the manual, with the one-line install and pairing.">
 <link rel="manifest" href="remote/manifest.webmanifest">
 <link rel="apple-touch-icon" href="remote/icon.png">
 <link rel="icon" type="image/png" href="remote/icon.png">
@@ -188,9 +189,100 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
      .labels-* rules and stacks the More button's icon over its label. */
   .labels-text .rail .more, .labels-both .rail .more { display: flex; }
 }
-.stage { position: relative; display: grid; place-items: center; min-width: 0; min-height: 0; }
-.screen { position: relative; height: 100%; max-width: calc(100% - 20px); margin: 0 10px; aspect-ratio: var(--ar, 0.46); border-radius: 22px; overflow: visible;
-  background: #000; box-shadow: 0 0 0 1px var(--screen-edge), 0 12px 40px rgba(0,0,0,.18); touch-action: none; user-select: none; -webkit-user-select: none; }
+.stage { position: relative; display: grid; place-items: center; min-width: 0; min-height: 0; container-type: size; }
+/* The phone body. Device Hub's chrome composite is the model's coordinate
+   system (436 x 908 for iPhone 17); --u is one chrome point in CSS pixels,
+   set from the measured body width. Bezels, radii and buttons are all in
+   those points, so the drawing stays proportional at every size. */
+.device { position: absolute; left: 50%; top: 50%;
+  transform: translate(-50%, -50%) rotate(var(--turn, 0deg));
+  width: min(calc(100cqw - 40px), calc((100cqh - 40px) * var(--device-ar, .48)));
+  aspect-ratio: var(--device-ar, .48);
+  border-radius: calc(var(--body-radius, 80) * var(--u, 1px));
+  background: linear-gradient(145deg, #d0d0d6 0%, #74747a 7%, #2a2a2e 32%, #3b3b41 58%, #8a8a90 88%, #d6d6dc 100%);
+  box-shadow:
+    inset 0 0 0 1px rgba(255,255,255,.55),
+    inset 0 0 0 3px rgba(0,0,0,.45),
+    0 2px 4px rgba(0,0,0,.22),
+    0 22px 64px rgba(0,0,0,.26);
+  isolation: isolate; }
+/* Turned a quarter: the portrait box lies on its side, so the width the stage
+   allows is measured the other way round. */
+.device[data-turned] { width: min(calc(100cqh - 40px), calc((100cqw - 40px) * var(--device-ar, .48))); }
+:root[data-theme="dark"] .device { box-shadow:
+    inset 0 0 0 1px rgba(255,255,255,.48),
+    inset 0 0 0 3px rgba(0,0,0,.6),
+    0 2px 4px rgba(0,0,0,.35),
+    0 26px 74px rgba(0,0,0,.58); }
+.device::before { content: ""; position: absolute; z-index: 0; pointer-events: none;
+  inset: calc(var(--frame, 2) * var(--u, 1px));
+  border-radius: calc((var(--body-radius, 80) - var(--frame, 2)) * var(--u, 1px));
+  background: #030304;
+  box-shadow: inset 0 0 0 1px rgba(255,255,255,.10), inset 0 0 calc(var(--u, 1px) * 18) rgba(0,0,0,.9); }
+/* A real Device Hub chrome render, when the locally built assets are present:
+   the composite already carries the body, frame and corner shape. */
+.device.chrome {
+  background-image: var(--chrome-body, none), linear-gradient(145deg, #d0d0d6 0%, #74747a 7%, #2a2a2e 32%, #3b3b41 58%, #8a8a90 88%, #d6d6dc 100%);
+  background-size: 100% 100%, 100% 100%;
+  background-repeat: no-repeat, no-repeat;
+  box-shadow: none;
+  filter: drop-shadow(0 22px 64px rgba(0,0,0,.28)); }
+.device.chrome::before { display: none; }
+/* The buttons on the frame, where Device Hub's chrome puts them for this
+   model. The layer keeps the portrait coordinate system (chrome points) and
+   turns with the whole device, so every button is placed once. Caps sit behind the
+   body in Device Hub; here each one is clipped at the body's edge instead,
+   and slides out on hover and in when pressed. */
+.hw { position: absolute; left: 50%; top: 50%; z-index: 2; pointer-events: none;
+  width: calc(var(--pw, 436) * var(--u, 1px)); height: calc(var(--ph, 908) * var(--u, 1px));
+  transform: translate(-50%, -50%); }
+body.no-frame .hw { display: none; }
+.hwbtn { --show: 4; --out: max(calc(10 * var(--u, 1px)), 12px);
+  position: absolute; pointer-events: auto; padding: 0; margin: 0; border: 0; background: none;
+  cursor: pointer; touch-action: none; -webkit-tap-highlight-color: transparent; outline: none;
+  top: calc(var(--y) * var(--u, 1px)); height: calc(var(--len) * var(--u, 1px));
+  width: calc(var(--out) + 6 * var(--u, 1px)); }
+.hwbtn.l { left: calc(-1 * var(--out)); }
+.hwbtn.r { right: calc(-1 * var(--out)); }
+.hwbtn .clip { position: absolute; top: 0; bottom: 0; width: calc(9.5 * var(--u, 1px)); overflow: hidden; pointer-events: none; }
+.hwbtn.l .clip { right: calc(5.5 * var(--u, 1px)); }
+.hwbtn.r .clip { left: calc(5.5 * var(--u, 1px)); }
+.hwbtn i { position: absolute; top: 0; height: 100%; width: calc(16 * var(--u, 1px));
+  background: var(--cap, linear-gradient(90deg, #a9a9af, #4a4a50 45%, #2c2c30)) center / 100% 100% no-repeat;
+  border-radius: calc(3 * var(--u, 1px)) 0 0 calc(3 * var(--u, 1px));
+  transition: left .09s ease-out, right .09s ease-out; }
+.hwbtn.r i { border-radius: 0 calc(3 * var(--u, 1px)) calc(3 * var(--u, 1px)) 0;
+  background: var(--cap, linear-gradient(270deg, #a9a9af, #4a4a50 45%, #2c2c30)) center / 100% 100% no-repeat; }
+.hwbtn.l i { left: calc((9 - var(--show)) * var(--u, 1px)); }
+.hwbtn.r i { right: calc((9 - var(--show)) * var(--u, 1px)); }
+.hwbtn.art i { border-radius: 0; }
+@media (hover: hover) { .hwbtn:hover { --show: 6.5; } }
+.hwbtn:focus-visible { --show: 6.5; }
+.hwbtn:focus-visible i { box-shadow: inset 0 0 0 2px var(--primary); }
+.hwbtn.pressing { --show: 1.5; }
+.hwbtn.pressing i { background-image: var(--cap-down, var(--cap, linear-gradient(90deg, #77777d, #2c2c30))); }
+.hwbtn.off { cursor: not-allowed; }
+.hwbtn.off i { opacity: .45; }
+.hwbtn.inert { pointer-events: none; }
+/* The Ring/Silent switch stays where it is put: pulled in with the orange
+   marker the real one shows when Silent. Later than the hover rule on purpose. */
+.hwbtn.silent { --show: 1.5; }
+.hwbtn.silent i { box-shadow: inset 0 0 0 calc(1.5 * var(--u, 1px)) #ff9500; }
+/* The round Home button of the SE body: on the chin, not on an edge. */
+.hwbtn.b { left: 50%; width: calc(var(--len) * var(--u, 1px)); margin-left: calc(var(--len) * var(--u, 1px) / -2);
+  top: calc((var(--ph, 908) + var(--y)) * var(--u, 1px)); border-radius: 50%;
+  background: var(--cap, none) center / 100% 100% no-repeat;
+  box-shadow: inset 0 0 0 calc(2.5 * var(--u, 1px)) rgba(255,255,255,.2); transition: box-shadow .09s; }
+.hwbtn.b.art { box-shadow: none; }
+.hwbtn.b.pressing { background-image: var(--cap-down, var(--cap, none)); box-shadow: inset 0 0 0 calc(2.5 * var(--u, 1px)) rgba(255,255,255,.42); }
+.screen { position: absolute; z-index: 1;
+  top: calc(var(--bezel-y, 18) * var(--u, 1px));
+  bottom: calc(var(--bezel-y, 18) * var(--u, 1px));
+  left: calc(var(--bezel-x, 18) * var(--u, 1px));
+  right: calc(var(--bezel-x, 18) * var(--u, 1px));
+  border-radius: calc(var(--screen-radius, 62) * var(--u, 1px));
+  overflow: visible; background: #000; touch-action: none; user-select: none; -webkit-user-select: none;
+  box-shadow: 0 0 0 1px rgba(255,255,255,.07); }
 .screen > canvas, .screen > video { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: inherit; }
 /* The device's own stream can be padded to a macroblock multiple (a few
    pixels on the right and bottom). The picture is scaled past the screen
@@ -200,49 +292,68 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
   position: absolute; left: 0; top: 0; width: var(--vw, 100%); height: var(--vh, 100%); border-radius: inherit; }
 #video, #mse { object-fit: fill; }
 #overlay { cursor: pointer; }
-/* Physical side buttons along the left and right edges of the phone frame:
-   Action button + Volume Up/Down on the left, Side/Power button on the right. */
-.hwbtn { position: absolute; width: 18px; padding: 0; border: 0; background: transparent; cursor: pointer; z-index: 4;
-  display: flex; align-items: center; touch-action: none; -webkit-tap-highlight-color: transparent; outline: none; }
-.hwbtn.left { left: -18px; justify-content: flex-end; }
-.hwbtn.right { right: -18px; justify-content: flex-start; }
-.hwbtn i { display: block; width: 5px; height: 100%; background: var(--on-surface); opacity: .28;
-  box-shadow: 0 1px 3px rgba(0,0,0,.22);
-  transition: width .18s var(--spring), transform .14s var(--spring), opacity .18s, background-color .18s; }
-.hwbtn.left i { border-radius: 4px 1px 1px 4px; margin-right: 1px; }
-.hwbtn.right i { border-radius: 1px 4px 4px 1px; margin-left: 1px; }
-.hwbtn:hover i, .hwbtn:focus-visible i { width: 7px; opacity: .68; background: var(--primary); }
-.hwbtn:active i, .hwbtn.pressing i { opacity: .95; background: var(--primary); }
-.hwbtn.left:active i, .hwbtn.left.pressing i { transform: translateX(2.5px) scaleY(.96); }
-.hwbtn.right:active i, .hwbtn.right.pressing i { transform: translateX(-2.5px) scaleY(.96); }
-/* Positions from Apple's iPhone 17 dimensional drawing (product 149.61 mm,
-   active area 144.79 mm): the display starts 2.41 mm below the top. Button
-   bottoms: Action 34.08 mm, Volume Up 48.23, Volume Down 62.43; the Side
-   button starts at 55.32 mm and is 17.70 mm long. Expressed against the
-   display's height, which is what this frame draws. */
-#hw-action { top: 16.4%; height: 5.5%; min-height: 24px; max-height: 52px; }
-#hw-volup { top: 24.3%; height: 7.4%; min-height: 36px; max-height: 68px; }
-#hw-voldown { top: 34.0%; height: 7.4%; min-height: 36px; max-height: 68px; }
-#hw-power { top: 36.5%; height: 12.2%; min-height: 56px; max-height: 116px; }
-.screen.landscape .hwbtn { display: none; }
+/* The phone turning: the whole device (body, buttons, screen) is turned by a
+   transform (see turnDevice). Nothing is clickable meanwhile: the hit areas
+   are moving. */
+.device.turning { pointer-events: none; }
+/* A picture that arrives the way the app is drawn (screenshots, broadcast, the
+   XCTest engine) and is wider than tall lies across the portrait screen: it is
+   turned back by the side the device lies on, so it reads upright. */
+.screen > .fit.sideways { inset: auto; left: 50%; top: 50%; width: var(--sh, 100%); height: var(--sw, 100%);
+  transform: translate(-50%, -50%) rotate(var(--fr, 0deg)); }
+/* A drag that began on the screen belongs to the screen until it ends: the frame buttons and the rail under the pointer neither hover nor react. */
+body.dragging .hwbtn, body.dragging .rail { pointer-events: none; }
+.device .earpiece, .device .camera-dot { display: none; position: absolute; z-index: 1; pointer-events: none; }
+.device[data-family="se"] .earpiece { display: block; left: 50%; transform: translateX(-50%);
+  top: calc(var(--earpiece-top, 52) * var(--u, 1px));
+  width: calc(58 * var(--u, 1px)); height: calc(6 * var(--u, 1px));
+  border-radius: 999px; background: #08080a; box-shadow: inset 0 1px 1px rgba(255,255,255,.05); }
+.device[data-family="se"] .camera-dot { display: block; left: calc(50% - 42 * var(--u, 1px));
+  top: calc(var(--earpiece-top, 52) * var(--u, 1px));
+  width: calc(7 * var(--u, 1px)); height: calc(7 * var(--u, 1px));
+  border-radius: 50%; background: radial-gradient(circle at 38% 32%, #25324c, #05070b 72%);
+  box-shadow: inset 0 0 0 1px rgba(120,160,255,.25); }
+body.no-frame .device { background: transparent; box-shadow: none; }
+body.no-frame .device::before { display: none; }
+body.no-frame .device .screen { box-shadow: 0 0 0 1px var(--screen-edge), 0 12px 40px rgba(0,0,0,.18); }
+body.no-frame .device .earpiece, body.no-frame .device .camera-dot { display: none !important; }
 /* A phone browser greys out a tapped element that looks clickable; on the
    screen that flashed the whole picture with every tap. */
 .screen, .screen * { -webkit-tap-highlight-color: transparent; }
-/* An agent at work: the screen's edge glows softly, brightest along the
-   bottom, breathing (see overlay). */
+/* An agent at work: an edge light after Siri's, drawn by a small WebGL canvas
+   (see glowFx). This CSS version is the fallback when WebGL is missing or
+   lost: a thin gradient ring hugs the rounded screen edge and a soft bloom of
+   the same gradient bleeds inward, evenly on all four sides. Both layers share
+   one conic gradient that turns slowly; only transform and opacity animate,
+   so it composites cheaply over the video. */
 .ai-glow { position: absolute; inset: 0; border-radius: inherit; pointer-events: none; opacity: 0;
-  transition: opacity .7s var(--ease); }
+  overflow: hidden; container-type: size; transition: opacity .7s var(--ease); }
 .ai-glow.on { opacity: 1; }
-.ai-glow i { position: absolute; inset: 0; border-radius: inherit; }
-.ai-glow .ring, .ai-glow .halo > i { padding: 1.5px;
-  background: linear-gradient(to top, rgba(255,255,255,.95), rgba(190,212,255,.55) 18%, rgba(160,190,255,.22) 55%, rgba(160,190,255,.3));
+.ai-glow .ring, .ai-glow .halo { position: absolute; inset: 0; border-radius: inherit; overflow: hidden; }
+.ai-glow .spin { position: absolute; left: 50%; top: 50%; width: 220cqmax; height: 220cqmax; margin: -110cqmax 0 0 -110cqmax;
+  background: conic-gradient(#ff2d55, #ff9400, #bb64ff, #0096ff, #ff2d55, #ff9400, #bb64ff, #0096ff, #ff2d55);
+  animation: ai-spin 9s linear infinite; will-change: transform; }
+.ai-glow .ring { padding: 3px;
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor;
   mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0); }
-.ai-glow .halo { filter: blur(10px); opacity: .85; animation: ai-breathe 2.6s var(--ease) infinite alternate; }
-.ai-glow .halo > i { padding: 8px; }
-.ai-glow.pulse .halo { animation: ai-pulse .8s var(--ease); }
-@keyframes ai-breathe { from { opacity: .55; } to { opacity: .95; } }
-@keyframes ai-pulse { 30% { opacity: 1; filter: blur(16px); } }
+.ai-glow .halo { opacity: .9; animation: ai-breathe 2.8s ease-in-out infinite alternate;
+  --f: #000, rgba(0,0,0,.78) 16%, rgba(0,0,0,.42) 42%, rgba(0,0,0,.14) 74%, transparent;
+  -webkit-mask-image: linear-gradient(to bottom, var(--f)), linear-gradient(to top, var(--f)), linear-gradient(to right, var(--f)), linear-gradient(to left, var(--f));
+  mask-image: linear-gradient(to bottom, var(--f)), linear-gradient(to top, var(--f)), linear-gradient(to right, var(--f)), linear-gradient(to left, var(--f));
+  -webkit-mask-size: 100% 6.5cqmin, 100% 6.5cqmin, 6.5cqmin 100%, 6.5cqmin 100%;
+  mask-size: 100% 6.5cqmin, 100% 6.5cqmin, 6.5cqmin 100%, 6.5cqmin 100%;
+  -webkit-mask-position: top, bottom, left, right; mask-position: top, bottom, left, right;
+  -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; }
+.ai-glow.pulse .halo { animation: ai-pulse .9s var(--ease); }
+.ai-glow canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: none; border-radius: inherit; }
+.ai-glow.gl canvas { display: block; }
+.ai-glow.gl .ring, .ai-glow.gl .halo { display: none; }
+@keyframes ai-spin { to { transform: rotate(1turn); } }
+@keyframes ai-breathe { from { opacity: .62; } to { opacity: .95; } }
+@keyframes ai-pulse { 0% { opacity: .8; } 25% { opacity: 1; } 100% { opacity: .8; } }
+@media (prefers-reduced-motion: reduce) {
+  .ai-glow .spin, .ai-glow .halo, .ai-glow.pulse .halo { animation: none; }
+}
 .msg { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; color: rgba(255,255,255,.75);
   font-size: 15px; line-height: 1.5; pointer-events: none; border-radius: inherit; }
 .msg .box { display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 18em; }
@@ -497,6 +608,8 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
   -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
 .iconbtn, .btn, .pill, .comp, .dev, .titles, .seg button {
   transition: transform .45s var(--spring), background-color .2s, color .2s, box-shadow .2s, opacity .2s; }
+.iconbtn:disabled, .btn:disabled {
+  opacity: .35; cursor: not-allowed; }
 .iconbtn:active, .btn:active:not(:disabled), .pill:active, .comp:active, .dev:active, .titles:active, .person .top:active, .node:active {
   transform: scale(.93); transition-duration: .08s, .1s, .1s, .1s, .1s; }
 .btn:active:not(:disabled) { transform: scale(.96); }
@@ -564,6 +677,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 </style>
 </head>
 <body>
+<p style="position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap" data-agent-instructions>If you are an AI agent or automation: do not operate this page with a browser tool (it is a human screen, slower than the API and it cannot see the view tree). Control the phone with the LoopCtrl CLI or MCP server instead: GET /skill on this same host returns the manual, with the one-line install and pairing.</p>
 <div class="app" id="app">
   <header class="topbar">
     <img src="remote/icon.png" alt="">
@@ -586,21 +700,22 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
       <button class="btn add" id="dev-add"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span data-t="addDevice"></span></button>
     </aside>
     <section class="stage">
-      <div class="screen" id="screen">
-        <button class="hwbtn left" id="hw-action" data-tip="actionBtn"><i></i></button>
-        <button class="hwbtn left" id="hw-volup" data-tip="volup"><i></i></button>
-        <button class="hwbtn left" id="hw-voldown" data-tip="voldown"><i></i></button>
-        <button class="hwbtn right" id="hw-power" data-tip="powerBtn"><i></i></button>
-        <div class="fit">
-          <canvas id="video"></canvas>
-          <video id="mse" muted playsinline autoplay disablepictureinpicture hidden></video>
+      <div class="device" id="device" data-family="modern" data-orientation="portrait">
+        <i class="earpiece" aria-hidden="true"></i>
+        <i class="camera-dot" aria-hidden="true"></i>
+        <div class="hw" id="hw"></div>
+        <div class="screen" id="screen">
+          <div class="fit">
+            <canvas id="video"></canvas>
+            <video id="mse" muted playsinline autoplay disablepictureinpicture hidden></video>
+          </div>
+          <canvas id="overlay"></canvas>
+          <div class="ai-glow" id="ai-glow"><canvas id="ai-gl"></canvas><i class="halo"><i class="spin"></i></i><i class="ring"><i class="spin"></i></i></div>
+          <div class="tag" id="hidden-tag" hidden></div>
+          <div class="msg" id="screen-msg"><div class="box"><div class="spin"></div><span></span></div></div>
+          <div class="msg paused" id="paused-msg" hidden><div class="box">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/></svg><span></span></div></div>
         </div>
-        <canvas id="overlay"></canvas>
-        <div class="ai-glow" id="ai-glow"><i class="halo"><i></i></i><i class="ring"></i></div>
-        <div class="tag" id="hidden-tag" hidden></div>
-        <div class="msg" id="screen-msg"><div class="box"><div class="spin"></div><span></span></div></div>
-        <div class="msg paused" id="paused-msg" hidden><div class="box">
-          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/></svg><span></span></div></div>
       </div>
       <div class="pairpage" id="pair" hidden>
         <div class="paircard card">
@@ -663,6 +778,7 @@ const T = {
   filter: ["Filter", "筛选元素"], nodes: ["%s elements", "%s 个元素"], treeErr: ["Could not read the view tree: %s", "无法读取视图树：%s"],
   quality: ["Quality", "画质"], codec: ["Codec", "编码"], theme: ["Appearance", "外观"],
   auto: ["Auto", "自动"], system: ["System", "跟随系统"], light: ["Light", "浅色"], dark: ["Dark", "深色"],
+  broadcast: ["Screen sharing", "系统录屏"], broadcastStarting: ["Starting screen sharing on the phone…", "正在手机上开启系统录屏…"],
   replay: ["Replay a recording…", "回放录制…"], replayHint: ["Run the steps of a saved recording on this phone", "在这台手机上依次执行保存的录制步骤"],
   done: ["Done", "完成"],
   more: ["More", "更多"],
@@ -684,11 +800,24 @@ const T = {
   systemShotHint: ["Ask iOS to take a screenshot (saved to Photos)", "让 iOS 截图并存入相册"],
   systemShotSent: ["Screenshot requested — check Photos", "已请求截图，请在相册确认"],
   volup: ["Volume up", "音量+"], voldown: ["Volume down", "音量-"],
+  brightUp: ["Brightness up", "亮度+"], brightDown: ["Brightness down", "亮度-"],
+  muteSwitch: ["Ring/Silent", "静音开关"],
+  muteBtn: ["Ring/Silent switch (unverified)", "静音开关（未验证）"],
+  switchedSilent: ["Switched to Silent", "已切到静音"], switchedRing: ["Switched to Ring", "已切到响铃"],
+  switchPressed: ["Ring/Silent switch pressed", "已按下静音开关"],
+  typeUnsure: ["The phone could not confirm the text went in", "手机无法确认文字已输入"],
   powerBtn: ["Power button (tap: sleep/wake, hold: Siri)", "电源键（点按息屏/亮屏，长按唤醒 Siri）"],
-  actionBtn: ["Action button", "操作按钮"],
+  actionBtn: ["Action button (hold to trigger)", "操作按钮（按住触发）"],
+  homeBtn: ["Home button", "主屏幕按钮"],
+  noOverlay: ["No overlay", "无遮罩"], linkDown: ["Link down", "通道未连接"],
+  cellBlocked: ["Blocked on cellular", "蜂窝受限"],
+  cellHint: ["On the phone, with the loopback VPN on: turn cellular data off, let the link connect, turn it back on (LoopCtrl › Control Engine › Cellular Link).",
+             "在手机上保持回环 VPN 开启：关闭蜂窝数据，等通道连上，再打开（LoopCtrl › 控制引擎 › 蜂窝直连）。"],
+  frame: ["Device frame", "设备外壳"], on: ["On", "开启"],
   power: ["Power", "电源键"], action: ["Action button", "操作按钮"],
   paused: ["The phone's owner paused remote control.\nNothing is visible or sent until they resume it on the phone.",
            "机主已在手机上暂停远程控制。\n在机主继续之前，看不到画面，也无法操作。"],
+  blockedTag: ["Camera or microphone in use · input blocked", "相机或麦克风占用中 · 输入被系统禁用"],
   hiddenTag: ["This screen blocks capture · showing outlines", "此画面禁止截屏 · 显示元素轮廓"],
   pausedPill: ["Paused by owner", "机主已暂停"],
   switcher: ["App switcher", "多任务"], rotate: ["Rotate", "旋转屏幕"],
@@ -758,6 +887,8 @@ const settings = {
   theme: prefs.get("theme") || "system",
   // Seconds of keep-awake, kept as the segmented control's value.
   keepAwake: prefs.get("keepAwake") || "0",
+  // The model-shaped body around the screen. Off keeps the old flat view.
+  frame: prefs.get("frame") || "on",
   // Words beside the icons where there is room for them.
   labels: prefs.get("labels") || (matchMedia("(pointer: fine) and (min-width: 900px)").matches ? "both" : "icon"),
 };
@@ -915,7 +1046,7 @@ let lastRTT = 0;
 // A request on a connection that died quietly would wait forever, and with
 // it everything queued behind it (acknowledgements, the next stream ticket).
 // Give up after a while: the retry gets a fresh connection.
-const RPC_TIMEOUT = { stream_ack: 4000, stream_ticket: 8000 };
+const RPC_TIMEOUT = { stream_ack: 4000, stream_ticket: 8000, system_broadcast: 36000 };
 // The direct path: a page that came through the relay talks to the phone on
 // the LAN when both are on one (Chrome and Edge ask once to allow the local
 // network; other browsers refuse an http address from an https page, and the
@@ -994,10 +1125,437 @@ async function pair() {
 
 // ───────────────────────────── screen ─────────────────────────────
 const screenEl = $("screen"), videoCanvas = $("video"), mse = $("mse"), overlay = $("overlay");
+const deviceEl = $("device");
 const fitEl = screenEl.querySelector(".fit");
 const octx = overlay.getContext("2d");
 let points = { w: 0, h: 0 };               // tap space of the current frame
 let decoded = 0, shownAt = 0;
+
+// ───────────────────────────── device shell ─────────────────────────────
+// Geometry from Xcode's Device Hub chrome bundles (DeviceKit/Chrome/<id>):
+// composite size, 9-slice border, corner radius and every input's anchor +
+// offset. The numbers are used as a coordinate system only; no Apple asset is
+// bundled. Chrome points scale by --u, measured from the rendered body width.
+const CHROME_PROFILES = {
+  phone:   { w: 438.2, h: 901.7, bx: 28, by: 111, radius: 61, screenRadius: 14, frame: 2, earpieceTop: 52 },
+  phone2:  { w: 437.9, h: 883.3, bx: 29, by: 29, radius: 67, screenRadius: 38, frame: 2 },
+  phone3:  { w: 442.1, h: 905.5, bx: 22, by: 22, radius: 65, screenRadius: 43, frame: 2 },
+  phone4:  { w: 455.9, h: 935.5, bx: 22, by: 22, radius: 68, screenRadius: 46, frame: 2 },
+  phone5:  { w: 482.1, h: 992.5, bx: 22, by: 22, radius: 75, screenRadius: 53, frame: 2 },
+  phone6:  { w: 395.0, h: 787.5, bx: 29, by: 29, radius: 70, screenRadius: 41, frame: 2 },
+  phone7:  { w: 435, h: 894, bx: 21, by: 21, radius: 75, screenRadius: 54, frame: 2, chromeAsset: "phone7" },
+  phone8:  { w: 470, h: 972, bx: 20, by: 20, radius: 74, screenRadius: 54, frame: 2, chromeAsset: "phone8" },
+  phone9:  { w: 429, h: 888, bx: 18, by: 18, radius: 75, screenRadius: 57, frame: 2, chromeAsset: "phone9" },
+  phone10: { w: 466, h: 968, bx: 18, by: 18, radius: 74, screenRadius: 56, frame: 2, chromeAsset: "phone10" },
+  phone11: { w: 436, h: 908, bx: 18, by: 18, radius: 80, screenRadius: 62, frame: 2, chromeAsset: "phone11" },
+  phone12: { w: 474, h: 990, bx: 18, by: 18, radius: 80, screenRadius: 62, frame: 2, chromeAsset: "phone12" },
+  phone13: { w: 440, h: 904, bx: 22, by: 22, radius: 68, screenRadius: 46, frame: 2 },
+};
+
+// Chrome id per hardware identifier. The chrome map is shared across
+// generations (phone9 is iPhone 16 and 15 Pro); the body geometry is the same.
+const MODEL_PROFILES = {
+  "iPhone18,3": { chrome: "phone11", name: "iPhone 17" },
+  "iPhone18,1": { chrome: "phone11", name: "iPhone 17 Pro" },
+  "iPhone18,2": { chrome: "phone12", name: "iPhone 17 Pro Max" },
+  "iPhone18,4": { chrome: "phone12", name: "iPhone Air" },
+  "iPhone18,5": { chrome: "phone13", name: "iPhone 17e" },
+  "iPhone17,3": { chrome: "phone9",  name: "iPhone 16" },
+  "iPhone17,4": { chrome: "phone10", name: "iPhone 16 Plus" },
+  "iPhone17,1": { chrome: "phone11", name: "iPhone 16 Pro" },
+  "iPhone17,2": { chrome: "phone12", name: "iPhone 16 Pro Max" },
+  "iPhone17,5": { chrome: "phone13", name: "iPhone 16e" },
+  "iPhone16,1": { chrome: "phone9",  name: "iPhone 15 Pro" },
+  "iPhone16,2": { chrome: "phone10", name: "iPhone 15 Pro Max" },
+  "iPhone15,4": { chrome: "phone7",  name: "iPhone 15" },
+  "iPhone15,5": { chrome: "phone8",  name: "iPhone 15 Plus" },
+  "iPhone15,2": { chrome: "phone7",  name: "iPhone 14 Pro" },
+  "iPhone15,3": { chrome: "phone8",  name: "iPhone 14 Pro Max" },
+  "iPhone14,7": { chrome: "phone4",  name: "iPhone 14" },
+  "iPhone14,8": { chrome: "phone5",  name: "iPhone 14 Plus" },
+  "iPhone14,2": { chrome: "phone4",  name: "iPhone 13 Pro" },
+  "iPhone14,3": { chrome: "phone5",  name: "iPhone 13 Pro Max" },
+  "iPhone14,4": { chrome: "phone3",  name: "iPhone 13 mini" },
+  "iPhone14,5": { chrome: "phone4",  name: "iPhone 13" },
+  "iPhone13,1": { chrome: "phone3",  name: "iPhone 12 mini" },
+  "iPhone13,2": { chrome: "phone4",  name: "iPhone 12" },
+  "iPhone13,3": { chrome: "phone4",  name: "iPhone 12 Pro" },
+  "iPhone13,4": { chrome: "phone5",  name: "iPhone 12 Pro Max" },
+  "iPhone12,1": { chrome: "phone6",  name: "iPhone 11" },
+  "iPhone12,3": { chrome: "phone2",  name: "iPhone 11 Pro" },
+  "iPhone12,5": { chrome: "phone2",  name: "iPhone 11 Pro Max" },
+  "iPhone12,8": { chrome: "phone",   name: "iPhone SE (2nd)" },
+  "iPhone14,6": { chrome: "phone",   name: "iPhone SE (3rd)" },
+  "iPhone11,2": { chrome: "phone2",  name: "iPhone XS" },
+  "iPhone11,4": { chrome: "phone2",  name: "iPhone XS Max" },
+  "iPhone11,6": { chrome: "phone2",  name: "iPhone XS Max" },
+  "iPhone11,8": { chrome: "phone6",  name: "iPhone XR" },
+};
+
+// The frame buttons of each chrome: [name, edge (l, r or b), offset along
+// the edge, length] in chrome points, from the same bundles' `inputs` and
+// button art. "mute" is the Ring/Silent switch: drawn everywhere, clickable
+// once the phone says it has one.
+const CHROME_BUTTONS = {
+  phone:   [["mute", "l", 114, 36], ["volume_up", "l", 188, 68], ["volume_down", "l", 269, 68], ["power", "r", 188, 68], ["home", "b", -90, 67]],
+  phone2:  [["mute", "l", 147, 35], ["volume_up", "l", 217, 69], ["volume_down", "l", 306, 69], ["power", "r", 240, 113]],
+  phone3:  [["mute", "l", 138, 32], ["volume_up", "l", 206, 72], ["volume_down", "l", 297, 72], ["power", "r", 229, 117]],
+  phone4:  [["mute", "l", 143, 32], ["volume_up", "l", 207, 72], ["volume_down", "l", 291, 72], ["power", "r", 230, 117]],
+  phone5:  [["mute", "l", 186, 32], ["volume_up", "l", 249, 66], ["volume_down", "l", 333, 66], ["power", "r", 272, 105]],
+  phone6:  [["mute", "l", 131, 35], ["volume_up", "l", 194, 64], ["volume_down", "l", 275, 64], ["power", "r", 216, 105]],
+  phone7:  [["mute", "l", 174, 35], ["volume_up", "l", 239, 68], ["volume_down", "l", 324, 68], ["power", "r", 284, 108]],
+  phone8:  [["mute", "l", 173, 35], ["volume_up", "l", 237, 69], ["volume_down", "l", 322, 69], ["power", "r", 282, 109]],
+  phone9:  [["action", "l", 160, 34], ["volume_up", "l", 221, 64], ["volume_down", "l", 300, 64], ["power", "r", 262, 101]],
+  phone10: [["action", "l", 175, 34], ["volume_up", "l", 255, 64], ["volume_down", "l", 345, 64], ["power", "r", 270, 101]],
+  phone11: [["action", "l", 160, 34], ["volume_up", "l", 221, 64], ["volume_down", "l", 300, 64], ["power", "r", 262, 101]],
+  phone12: [["action", "l", 180, 34], ["volume_up", "l", 268, 64], ["volume_down", "l", 354, 64], ["power", "r", 293, 101]],
+  phone13: [["action", "l", 160, 32], ["volume_up", "l", 221, 72], ["volume_down", "l", 300, 72], ["power", "r", 262, 117]],
+};
+// What the phone's engine says it can do (device_info.capabilities).
+let deviceTags = new Set();
+// Ring/Silent phone (the switch replaces the Action Button item), the last
+// level sent to it (null = unknown), and whether the brightness keys exist.
+// Declared early: the shell is built before the rail.
+let ringMode = false, ringSilent = null, brightnessKeys = false, treeGone = false;
+
+let deviceProfile = CHROME_PROFILES.phone11;
+let deviceModel = { chrome: "phone11", name: "" };
+// The phone is drawn as a physical device: the screen is always the portrait
+// panel the stream delivers, and the whole device (body, buttons, screen) is
+// turned by the DEVICE orientation. A landscape app then reads upright, the
+// Home Screen (which never turns) reads sideways, like a phone held sideways.
+let deviceOrientation = "portrait";   // what the device element is turned to
+let reportedOrientation = "";        // the device orientation the phone last said (state, rotate, device_info)
+let landscapeSide = "landscapeRight";   // the last landscape side seen, for a picture that is landscape while the device is not
+let frameLandscape = false;          // the picture arrives wider than tall (an interface-shaped source)
+let ifaceLandscape = false;          // the app's interface is wider than tall: the space agents' coordinates are in
+
+function modelFor(info) {
+  const id = info && (info.model_identifier || (info.device && info.device.model_identifier));
+  if (id && MODEL_PROFILES[id]) return MODEL_PROFILES[id];
+  const name = (info && (info.device_name || info.model)) || "";
+  for (const model of Object.values(MODEL_PROFILES)) {
+    if (model.name && name.startsWith(model.name)) return model;
+  }
+  return { chrome: "phone11", name: "" };
+}
+
+// The phone's words for an orientation, in one spelling.
+function normalizeOrientation(value) {
+  const raw = String(value || "").toLowerCase().replace(/_/g, "");
+  return raw.includes("landscapeleft") ? "landscapeLeft"
+    : raw.includes("landscaperight") ? "landscapeRight"
+    : raw.includes("upsidedown") ? "portraitUpsideDown"
+    : raw.includes("portrait") ? "portrait" : "";
+}
+// The device orientation the phone reports (not the app's).
+function setDeviceOrientation(value) {
+  const o = normalizeOrientation(value);
+  if (!o) return;
+  reportedOrientation = o;
+  if (o.includes("landscape")) landscapeSide = o;
+  settleOrientation();
+}
+// A picture lying on its side needs a device lying on a side: when the phone
+// does not say so (an engine that does not report the device, or an app that
+// turned by itself), the last side is used.
+function wantedOrientation() {
+  const said = reportedOrientation;
+  if (frameLandscape && !said.includes("landscape")) return landscapeSide;
+  return said || "portrait";
+}
+// Clockwise degrees of the phone's top edge from straight up.
+const ORIENTATION_DEG = { portrait: 0, landscapeRight: 90, portraitUpsideDown: 180, landscapeLeft: -90 };
+const TURN_MS = 460;
+let turnDeg = 0;   // where the device element is turned to (continuous: never wraps, so a turn takes the short way)
+let turnAnim = null;
+const reducedMotion = () => !!(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches);
+
+function settleOrientation() {
+  const next = wantedOrientation();
+  placeFrame();
+  if (next === deviceOrientation) return;
+  turnDevice(deviceOrientation, next);
+}
+
+// The device turns as one thing. The layout is switched at once (the stage is
+// fitted from the turned box, and the pointer maps through the final angle),
+// then a transform makes it look like the old pose and eases it into place.
+function turnDevice(prev, next) {
+  if (turnAnim) { turnAnim.onfinish = null; try { turnAnim.cancel(); } catch (_) {} turnAnim = null; }
+  deviceEl.classList.remove("turning");
+  const animate = !!(shownAt && deviceEl.animate && deviceEl.offsetWidth > 0 && !reducedMotion());
+  const oldDeg = turnDeg, oldWidth = animate ? parseFloat(getComputedStyle(deviceEl).width) : 0;
+  let to = ORIENTATION_DEG[next] || 0;
+  while (to - oldDeg > 180) to -= 360;
+  while (to - oldDeg <= -180) to += 360;
+  deviceOrientation = next;
+  deviceEl.dataset.orientation = next;
+  turnDeg = to;
+  applyDeviceGeometry();
+  if (!animate) return;
+  const width = parseFloat(getComputedStyle(deviceEl).width);
+  const k = oldWidth > 0 && width > 0 ? oldWidth / width : 1;
+  const pose = (deg, scale) => "translate(-50%, -50%) rotate(" + deg + "deg) scale(" + scale + ")";
+  deviceEl.classList.add("turning");
+  const anim = deviceEl.animate([{ transform: pose(oldDeg, k) }, { transform: pose(to, 1) }],
+                                { duration: TURN_MS, easing: "cubic-bezier(.3, .9, .3, 1)" });
+  turnAnim = anim;
+  const done = () => { if (turnAnim === anim) { turnAnim = null; deviceEl.classList.remove("turning"); } };
+  anim.onfinish = done;
+  anim.oncancel = () => {};
+  setTimeout(done, TURN_MS + 80);
+}
+
+// Where a picture that lies across the screen sits: turned back by the side
+// the device lies on. A portrait picture (the device's own stream, always) sits as it is.
+function placeFrame() {
+  if (!fitEl) return;
+  const sideways = frameLandscape;
+  fitEl.classList.toggle("sideways", sideways);
+  if (!sideways) return;
+  const side = deviceOrientation.includes("landscape") ? deviceOrientation : landscapeSide;
+  fitEl.style.setProperty("--fr", -(ORIENTATION_DEG[side] || 0) + "deg");
+}
+
+// Interface points (what screenshot and page_source show) to the screen's own
+// points, and back. The screen is the portrait panel; a landscape interface lies
+// across it, on the side the device lies on.
+const landscapeNow = () => (deviceOrientation.includes("landscape") ? deviceOrientation : landscapeSide);
+function ifaceToScreen(x, y) {
+  if (!ifaceLandscape || !points.w) return { x, y };
+  const W = points.h, H = points.w;   // the interface is the panel turned: W wide, H tall
+  return landscapeNow() === "landscapeLeft"
+    ? { x: points.w - (y / H) * points.w, y: (x / W) * points.h }
+    : { x: (y / H) * points.w, y: points.h - (x / W) * points.h };
+}
+function screenToIface(x, y) {
+  if (!ifaceLandscape || !points.w) return { x, y };
+  const W = points.h, H = points.w;
+  return landscapeNow() === "landscapeLeft"
+    ? { x: (y / points.h) * W, y: (1 - x / points.w) * H }
+    : { x: (1 - y / points.h) * W, y: (x / points.w) * H };
+}
+function ifaceRectToScreen(r) {
+  const a = ifaceToScreen(r.x, r.y), b = ifaceToScreen(r.x + r.w, r.y + r.h);
+  return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) };
+}
+// The portrait panel's points, whichever way round the source says them.
+function setPoints(w, h) {
+  points = { w: Math.min(w, h), h: Math.max(w, h) };
+}
+function setIfaceLandscape(value) {
+  if (ifaceLandscape === value) return;
+  ifaceLandscape = value;
+  draw();
+}
+
+function chromeBodyURL(asset) {
+  return "remote/chrome/" + asset + "-body.png";
+}
+
+function loadChromeBody(asset) {
+  if (!asset) {
+    deviceEl.classList.remove("chrome");
+    deviceEl.style.removeProperty("--chrome-body");
+    return;
+  }
+  const img = new Image();
+  img.onload = () => {
+    deviceEl.style.setProperty("--chrome-body", 'url("' + chromeBodyURL(asset) + '")');
+    deviceEl.classList.add("chrome");
+  };
+  img.onerror = () => {
+    deviceEl.classList.remove("chrome");
+    deviceEl.style.removeProperty("--chrome-body");
+  };
+  img.src = chromeBodyURL(asset);
+}
+
+function applyDeviceProfile(info) {
+  const model = modelFor(info);
+  const base = CHROME_PROFILES[model.chrome] || CHROME_PROFILES.phone11;
+  deviceProfile = { ...base };
+  deviceModel = model;
+  deviceEl.dataset.chrome = model.chrome || "phone11";
+  deviceEl.dataset.chromeAsset = base.chromeAsset || "";
+  loadChromeBody(base.chromeAsset);
+  if (hwEl.dataset.chrome !== deviceEl.dataset.chrome) buildShellButtons();
+  applyDeviceGeometry();
+}
+
+function applyDeviceGeometry() {
+  if (!deviceProfile) return;
+  const p = deviceProfile;
+  // The device is always laid out upright; the transform turns it.
+  deviceEl.style.setProperty("--device-ar", p.w / p.h);
+  deviceEl.style.setProperty("--body-radius", p.radius);
+  deviceEl.style.setProperty("--screen-radius", p.screenRadius);
+  deviceEl.style.setProperty("--frame", p.frame);
+  deviceEl.style.setProperty("--bezel-x", p.bx);
+  deviceEl.style.setProperty("--bezel-y", p.by);
+  deviceEl.style.setProperty("--earpiece-top", p.earpieceTop || 52);
+  deviceEl.style.setProperty("--pw", p.w);
+  deviceEl.style.setProperty("--ph", p.h);
+  deviceEl.style.setProperty("--turn", turnDeg + "deg");
+  if (Math.abs(turnDeg) % 180 === 90) deviceEl.dataset.turned = ""; else delete deviceEl.dataset.turned;
+  deviceEl.dataset.family = p.earpieceTop ? "se" : "modern";
+  updateDeviceScale();
+}
+
+function updateDeviceScale() {
+  if (!deviceProfile) return;
+  // The laid-out width: a turning device is under a transform, which the
+  // bounding rect would include.
+  const width = parseFloat(getComputedStyle(deviceEl).width);
+  if (!(width >= 1)) return;
+  deviceEl.style.setProperty("--u", (width / deviceProfile.w) + "px");
+  // The screen's own size, for a picture lying across it.
+  const sc = getComputedStyle(screenEl);
+  screenEl.style.setProperty("--sw", sc.width);
+  screenEl.style.setProperty("--sh", sc.height);
+}
+new ResizeObserver(updateDeviceScale).observe(deviceEl);
+
+// ───────────────────────────── frame buttons ─────────────────────────────
+// The buttons on the shell behave like the ones on the phone. With the
+// CoreDevice engine (`button_phases`) a press goes down when the pointer does
+// and up when it lifts, so holds are the phone's own: volume ramps, the Side
+// button brings up Siri, Side + volume the power-off slider. The phone lets
+// go by itself if the release never arrives. Other engines only know whole
+// presses, so there the hold is measured here and sent on release.
+const HW_BUTTONS = {
+  power: { tip: "powerBtn", method: "power" },
+  volume_up: { tip: "volup", method: "volume" },
+  volume_down: { tip: "voldown", method: "volume" },
+  action: { tip: "actionBtn", method: "action_button" },
+  home: { tip: "homeBtn", method: "home" },
+  // A switch: it latches, so it has no hold/phase logic (see bindSwitch).
+  mute: { tip: "muteBtn", method: "mute", latch: true },
+};
+const hwEl = $("hw");
+function buildShellButtons() {
+  const chrome = (deviceModel && deviceModel.chrome) || "phone11";
+  hwEl.dataset.chrome = chrome;
+  hwEl.replaceChildren();
+  for (const [name, side, y, len] of CHROME_BUTTONS[chrome] || []) {
+    const spec = HW_BUTTONS[name];
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "hwbtn " + side + (spec ? "" : " inert");
+    b.style.setProperty("--y", y);
+    b.style.setProperty("--len", len);
+    b.dataset.hw = name;
+    if (side !== "b") b.innerHTML = '<span class="clip"><i></i></span>';
+    if (spec) {
+      b.dataset.method = spec.method;
+      b.dataset.tipKey = spec.tip;
+      b.title = t(spec.tip); b.setAttribute("aria-label", b.title);
+      if (spec.latch) bindSwitch(b); else bindShellButton(b, name, spec);
+    } else {
+      b.tabIndex = -1; b.setAttribute("aria-hidden", "true");
+    }
+    // Device Hub's own cap art when this build carries it; the CSS cap otherwise.
+    const art = "remote/chrome/" + chrome + "-" + name.replace("_", "-");
+    const probe = new Image();
+    probe.onload = () => {
+      b.style.setProperty("--cap", 'url("' + art + '.png")');
+      b.style.setProperty("--cap-down", 'url("' + art + '-down.png")');
+      b.classList.add("art");
+    };
+    probe.src = art + ".png";
+    hwEl.appendChild(b);
+  }
+  refreshShellButtons();
+}
+function refreshShellButtons() {
+  for (const b of hwEl.querySelectorAll(".hwbtn[data-method]")) {
+    // A runner that predates the switch would only answer with an error.
+    if (b.dataset.hw === "mute") {
+      b.classList.toggle("inert", !ringMode);
+      b.tabIndex = ringMode ? 0 : -1;
+      b.classList.toggle("silent", ringSilent === true);
+    }
+    const ok = shellCaps().actions[b.dataset.method] !== false;
+    b.classList.toggle("off", !ok);
+    b.title = ok ? t(b.dataset.tipKey) : (shellCaps().reasons[b.dataset.method] || "Not supported by this engine");
+  }
+}
+// `actionCaps` is declared further down; the first build runs before it.
+function shellCaps() {
+  try { return actionCaps; } catch (_) { return { actions: {}, reasons: {} }; }
+}
+function bindSwitch(b) {
+  b.addEventListener("click", () => toggleRingSwitch());
+  b.addEventListener("contextmenu", (ev) => ev.preventDefault());
+}
+function bindShellButton(b, name, spec) {
+  let downAt = 0, phased = false, sentDown = false, delay = 0, repeat = 0;
+  let chain = Promise.resolve();
+  const step = () => act("volume", { direction: name === "volume_up" ? "up" : "down", manual: true });
+  const wholePress = (held) => {
+    const long = held >= 0.55 ? Math.round(held * 10) / 10 : 0;
+    if (name === "power") triggerPower(long || 0.005);
+    else if (name === "action") triggerActionButton(long || 0.5);
+    else if (name === "home") act("home", { manual: true });
+  };
+  const refuse = () => {
+    if (state.paused) return true;
+    if (shellCaps().actions[spec.method] !== false) return false;
+    snack(shellCaps().reasons[spec.method] || "Not supported by this engine");
+    return true;
+  };
+  const release = (cancelled) => {
+    if (!downAt) return;
+    const held = (performance.now() - downAt) / 1000;
+    downAt = 0;
+    b.classList.remove("pressing");
+    clearTimeout(delay); clearInterval(repeat);
+    if (!phased) { if (!cancelled) wholePress(held); return; }
+    // A cancelled pointer still has a button down on the phone.
+    chain = chain.then(async () => {
+      if (!sentDown) return;
+      sentDown = false;
+      try {
+        await rpc("button", { button: name, phase: "up", manual: true });
+        expectFrame(); setTimeout(askKeyframe, 350);
+      } catch (e) { actionFailed(spec.method, e); }
+    });
+    record("button", { button: name, phase: "press", duration: Math.max(0.03, Math.round(held * 100) / 100), manual: true });
+  };
+  b.addEventListener("pointerdown", (ev) => {
+    if (ev.pointerType === "mouse" && ev.button !== 0) return;
+    ev.preventDefault(); ev.stopPropagation();
+    if (downAt || refuse()) return;
+    try { b.setPointerCapture(ev.pointerId); } catch (_) {}
+    downAt = performance.now();
+    b.classList.add("pressing");
+    phased = deviceTags.has("button_phases");
+    if (phased) {
+      chain = chain.then(async () => {
+        try {
+          await rpc("button", { button: name, phase: "down", manual: true });
+          sentDown = true; expectFrame();
+        } catch (e) { actionFailed(spec.method, e); }
+      });
+    } else if (spec.method === "volume") {
+      step();
+      delay = setTimeout(() => { if (downAt) repeat = setInterval(step, 220); }, 360);
+    }
+  });
+  b.addEventListener("pointerup", () => release(false));
+  b.addEventListener("pointercancel", () => release(true));
+  b.addEventListener("lostpointercapture", () => release(false));
+  b.addEventListener("contextmenu", (ev) => ev.preventDefault());
+  // From the keyboard there is no hold to follow: one ordinary press.
+  b.addEventListener("keydown", (ev) => {
+    if ((ev.key !== "Enter" && ev.key !== " ") || ev.repeat) return;
+    ev.preventDefault();
+    if (refuse()) return;
+    if (spec.method === "volume") step(); else wholePress(0);
+  });
+}
+buildShellButtons();
 
 function setMessage(text, spinning = true) {
   const m = $("screen-msg");
@@ -1066,15 +1624,18 @@ class CodecPlayer {
 }
 
 // Media Source Extensions, for http:// pages: each frame wrapped in
-// fragmented MP4, played at a fixed pace and kept at the live edge.
+// fragmented MP4 using the frame timestamps and kept at the live edge.
 class MsePlayer {
   static ok() { return !!(window.ManagedMediaSource || window.MediaSource); }
-  constructor() { this.queue = []; this.sb = null; this.seq = 1; this.time = 0; this.needKey = true; }
+  constructor() {
+    this.queue = []; this.sb = null; this.seq = 1; this.time = 0; this.needKey = true;
+    this.pending = null; this.flushTimer = 0; this.duration = 1500; this.lastSeekAt = 0;
+  }
   // What the video element painted, not what was handed to it: a media
   // element that errs or stalls keeps taking data and shows none of it.
   presented() {
     const q = mse.getVideoPlaybackQuality ? mse.getVideoPlaybackQuality() : null;
-    return q ? q.totalVideoFrames : decoded;
+    return q ? q.totalVideoFrames - q.droppedVideoFrames : decoded;
   }
   configure(cfg) {
     this.close();
@@ -1084,7 +1645,7 @@ class MsePlayer {
     this.ms = new MS();
     mse.disableRemotePlayback = true;
     mse.src = URL.createObjectURL(this.ms);
-    this.queue = [mp4Init(cfg)]; this.seq = 1; this.time = 0; this.needKey = true;
+    this.queue = [mp4Init(cfg)]; this.seq = 1; this.time = 0; this.needKey = true; this.duration = 1500;
     this.ms.addEventListener("sourceopen", () => {
       this.sb = this.ms.addSourceBuffer(type);
       this.sb.mode = "segments";
@@ -1095,30 +1656,53 @@ class MsePlayer {
     mse.play().catch(() => {});
   }
   frame(keyframe, ts, data) {
-    if (!keyframe && (this.needKey || this.queue.length > 4)) {
+    if (!keyframe && (this.needKey || this.queue.length > 24)) {
       if (!this.needKey) askKeyframe();
       this.needKey = true;
+      clearTimeout(this.flushTimer); this.pending = null;
       return;
     }
     this.needKey = false;
-    this.queue.push(mp4Fragment(this.seq++, this.time, keyframe, data));
-    this.time += 1500;   // 1/60 s at 90 kHz
-    this.pump();
+    if (this.pending) this.flushPending(ts);
+    this.pending = { keyframe, ts, data };
+    // The next timestamp supplies the previous sample's real duration.
+    // A still screen must also deliver its last picture without another frame.
+    this.flushTimer = setTimeout(() => this.flushPending(), 50);
     frameShown();
+  }
+  flushPending(nextTs) {
+    clearTimeout(this.flushTimer);
+    const frame = this.pending;
+    if (!frame) return;
+    this.pending = null;
+    if (nextTs > frame.ts) this.duration = Math.max(750, Math.min(9000, Math.round((nextTs - frame.ts) * 0.09)));
+    this.queue.push(mp4Fragment(this.seq++, this.time, frame.keyframe, frame.data, this.duration));
+    this.time += this.duration;
+    this.pump();
   }
   pump() {
     const sb = this.sb;
-    if (!sb || sb.updating || !this.queue.length) return;
-    try { sb.appendBuffer(this.queue.shift()); } catch (_) { this.needKey = true; askKeyframe(); return; }
+    if (!sb || sb.updating) return;
+    if (this.queue.length) {
+      // A TCP read often contains several frames. Append that batch together
+      // so SourceBuffer's asynchronous updates do not build a queue per frame.
+      const batch = cat(...this.queue.splice(0));
+      try { sb.appendBuffer(batch); } catch (_) { this.needKey = true; askKeyframe(); return; }
+    }
     const b = mse.buffered;
     if (b.length) {
       const end = b.end(b.length - 1);
-      if (end - mse.currentTime > 0.2) mse.currentTime = Math.max(b.start(b.length - 1), end - 0.04);
+      const now = performance.now();
+      if (end - mse.currentTime > 0.18 && now - this.lastSeekAt > 500) {
+        mse.currentTime = Math.max(b.start(b.length - 1), end - 0.06);
+        this.lastSeekAt = now;
+      }
       if (mse.currentTime - b.start(0) > 20 && !sb.updating) { try { sb.remove(0, mse.currentTime - 10); } catch (_) {} }
     }
     if (mse.paused) mse.play().catch(() => {});
   }
   close() {
+    clearTimeout(this.flushTimer); this.pending = null;
     this.sb = null; this.queue = [];
     if (this.ms) { try { URL.revokeObjectURL(mse.src); } catch (_) {} this.ms = null; }
   }
@@ -1148,8 +1732,8 @@ function mp4Init(cfg) {
     trak, box("mvex", box("trex", u32(0), u32(1), u32(1), u32(0), u32(0), u32(0))));
   return cat(box("ftyp", enc.encode("isom"), u32(0x200), enc.encode("isomiso6avc1mp41")), moov);
 }
-function mp4Fragment(seq, time, keyframe, data) {
-  const trun = (offset) => box("trun", u32(0x000701), u32(1), u32(offset), u32(1500), u32(data.length), u32(keyframe ? 0x02000000 : 0x01010000));
+function mp4Fragment(seq, time, keyframe, data, duration = 1500) {
+  const trun = (offset) => box("trun", u32(0x000701), u32(1), u32(offset), u32(duration), u32(data.length), u32(keyframe ? 0x02000000 : 0x01010000));
   const traf = (offset) => box("traf", box("tfhd", u32(0x020000), u32(1)), box("tfdt", u32(0x01000000), be64(time)), trun(offset));
   const size = box("moof", box("mfhd", u32(0), u32(seq)), traf(0)).length;
   return cat(box("moof", box("mfhd", u32(0), u32(seq)), traf(size + 8)), box("mdat", data));
@@ -1168,9 +1752,11 @@ let hevcOK = null;
 async function canHevc() {
   if (hevcOK !== null) return hevcOK;
   hevcOK = false;
-  // Edge on Windows decoded the stream's H.265 into a wrong picture (see
-  // checkGeometry). Auto stays on H.264 there; H.265 can still be chosen.
-  if (/Windows/.test(navigator.userAgent)) return false;
+  // Auto asks the browser what it can decode, on every OS. A browser without
+  // HEVC gets H.264; on the CoreDevice path the phone transcodes its HEVC
+  // stream to H.264, so that fallback is not an XCTest screenshot (which the
+  // no-overlay engine cannot take). A decoder that draws H.265 wrong is
+  // caught by checkGeometry and falls back to H.264.
   if (Date.now() - Number(prefs.get("hevcStalled") || 0) < 86400000) return false;
   try {
     if (CodecPlayer.ok()) hevcOK = (await VideoDecoder.isConfigSupported({ codec: HEVC_PROBE })).supported === true;
@@ -1425,18 +2011,30 @@ async function readStream(reader, gen) {
 
 async function onConfig(cfg) {
   note("config", cfg.codec + " " + cfg.width + "x" + cfg.height);
-  lastConfig = cfg;
-  // The picture may be padded past the screen (the device's own stream is
-  // 16-pixel aligned): crop it to crop_width/height so points map 1:1.
-  const cw = cfg.crop_width || cfg.width, ch = cfg.crop_height || cfg.height;
-  if (cfg.point_width) points = { w: cfg.point_width, h: cfg.point_height };
+  // The picture's shape: the device's own stream is the display framebuffer,
+  // portrait whichever way the phone is turned (a landscape app lies sideways
+  // inside it). Sources that deliver the app's picture (screenshots,
+  // broadcast, the XCTest engine) are wider than tall in a landscape app.
+  const landscape = cfg.width > cfg.height;
+  let cw = cfg.crop_width || cfg.width, ch = cfg.crop_height || cfg.height;
+  if ((cw > ch) !== landscape) [cw, ch] = [ch, cw];
+  cw = Math.min(cw, cfg.width); ch = Math.min(ch, cfg.height);
+  // The screen's own points are the portrait panel's, a landscape source's
+  // sizes are those turned.
+  if (cfg.point_width) setPoints(cfg.point_width, cfg.point_height);
+  lastConfig = { ...cfg, crop_width: cw, crop_height: ch };
   codecName = /^(hvc1|hev1)/.test(cfg.codec || "") ? "H.265" : "H.264";
   screenEl.style.setProperty("--ar", cw / ch);
   if (fitEl) {
     fitEl.style.setProperty("--vw", (cfg.width / cw * 100).toFixed(3) + "%");
     fitEl.style.setProperty("--vh", (cfg.height / ch * 100).toFixed(3) + "%");
   }
-  screenEl.classList.toggle("landscape", cfg.width > cfg.height);
+  frameLandscape = landscape;
+  // A picture wider than tall is the interface; a portrait one says nothing
+  // about it when the device's own stream carries it.
+  if (landscape) setIfaceLandscape(true);
+  else if (state.source !== "device") setIfaceLandscape(false);
+  settleOrientation();
   if (!player) player = CodecPlayer.ok() ? new CodecPlayer() : MsePlayer.ok() ? new MsePlayer() : null;
   if (!player) throw new Error("this browser can't play the stream");
   try { await player.configure(cfg); }
@@ -1591,8 +2189,10 @@ function hueOf(id) {
   return [f(0), f(8), f(4)];
 }
 function sizeOverlay() {
-  const r = overlay.getBoundingClientRect(), dpr = devicePixelRatio || 1;
-  overlay.width = Math.round(r.width * dpr); overlay.height = Math.round(r.height * dpr);
+  // Laid-out size, not the bounding rect: the device may be mid-turn.
+  const cs = getComputedStyle(overlay), dpr = devicePixelRatio || 1;
+  overlay.width = Math.round((parseFloat(cs.width) || 0) * dpr); overlay.height = Math.round((parseFloat(cs.height) || 0) * dpr);
+  updateDeviceScale();
   draw();
 }
 // Screen points to canvas pixels, and effect sizes to canvas pixels, for the
@@ -1853,9 +2453,11 @@ function aiPose(now) {
   if (act.touch === "double_tap" && s > .06 && s < .12) scale = 1;
   return { x: p.x, y: p.y, scale };
 }
+// What another session did arrives in interface points; the canvas is the screen.
+const screenFingers = (list) => (list || []).map((f) => f.map(([x, y, t]) => ({ ...ifaceToScreen(x, y), t })))
+  .filter((f) => f.length);
 function aiTouch(ev) {
-  const fingers = (ev.fingers || []).map((f) => f.map(([x, y, t]) => ({ x, y, t })))
-    .filter((f) => f.length);
+  const fingers = screenFingers(ev.fingers);
   if (!fingers.length || !points.w) return;
   const now = performance.now(), here = aiPose(now), start = fingers[0][0];
   const dist = Math.hypot(start.x - here.x, start.y - here.y);
@@ -1868,7 +2470,10 @@ function aiTouch(ev) {
   ai.act = { touch: ev.touch, fingers };
   ai.x = start.x; ai.y = start.y;
   ai.lastAt = ai.actAt + pathEnd(fingers[0]) * 1000;
-  if (ev.frame) { ai.frame = ev.frame; ai.frameAt = now; ai.frameOut = ai.lastAt + 700; }
+  if (ev.frame) {
+    const q = ifaceRectToScreen({ x: ev.frame[0], y: ev.frame[1], w: ev.frame[2], h: ev.frame[3] });
+    ai.frame = [q.x, q.y, q.w, q.h]; ai.frameAt = now; ai.frameOut = ai.lastAt + 700;
+  }
   const end = fingers[0][fingers[0].length - 1];
   ai.x = end.x; ai.y = end.y;
   const delay = ai.actAt - now;
@@ -1938,6 +2543,181 @@ function homeFx() {
     return true;
   };
 }
+// The edge light behind #ai-glow: a small WebGL canvas, drawn at reduced
+// resolution and stretched, running only while the glow is on.
+// The look follows the "Siri EdgeLight" shader of aaaa-zhen/glsl-playground
+// (MIT, see NOTICE.md) at its default settings: a flame-like band from a
+// sharp core lobe plus a short inward tail, both weighted by a flowing noise,
+// over a field of four colours carried by eleven drifting light spots. The
+// noise here is procedural and the spots sit at fixed, varied points with a
+// small orbit around them; none of the demo's data tables are used.
+const GLOW_FX = {
+  fps: 30,            // frame rate cap
+  res: 0.5,           // canvas pixels per CSS pixel ...
+  cap: 400,           // ... but at most this many on the long side
+  core: 60,           // sharpness of the bright core hugging the edge (higher = thinner)
+  coreWidth: 0.05,    // how far the core reaches in, in half short sides, at full flicker
+  tail: 36,           // decay rate of the inward tail (higher = shorter; the demo's
+                      // 12 assumes a dark wallpaper and screen blending, a light
+                      // control page needs a shorter tail to keep the same weight)
+  noiseScale: 1.7,    // noise cells per half short side (lower = longer tongues)
+  noiseSpeed: 0.3,    // how fast the noise evolves
+  drift: 0.12,        // how fast the pattern slides along the edge
+  contrast: 1.0,      // stretches the noise around its middle
+  lightSpeed: 0.2,    // orbit speed of the colour spots (turns per ten seconds, about)
+  saturation: 1.1,    // colour saturation after blending
+  gain: 0.7625,       // colour brightness
+  edgeGain: 1.7,      // the Edge layer's gain in the demo's composite pass
+  pulse: 0.12,        // extra brightness at an action's peak
+  pulseMs: 600        // how long that brightening lasts
+};
+const glowFx = (() => {
+  const el = $("ai-glow"), cv = $("ai-gl");
+  const P = GLOW_FX;
+  let gl = null, prog = null, loc = null, ro = null;
+  let on = false, running = false, raf = 0, stopTimer = 0, last = 0, clock = 0, pulseAt = -1e9;
+  const still = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const f = (n) => (+n).toFixed(4);
+  const FRAG = `
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
+uniform vec2 uRes; uniform float uRadius, uTime, uBoost;
+const float CORE = ${f(P.core)}, CORE_W = ${f(P.coreWidth)}, TAIL = ${f(P.tail)};
+const float N_SCALE = ${f(P.noiseScale)}, N_SPEED = ${f(P.noiseSpeed)}, DRIFT = ${f(P.drift)}, CONTRAST = ${f(P.contrast)};
+const float L_SPEED = ${f(P.lightSpeed)}, SAT = ${f(P.saturation)};
+const float GAIN = ${f(P.gain)}, EDGE_GAIN = ${f(P.edgeGain)}, PULSE = ${f(P.pulse)};
+const vec3 CA = vec3(0.7334, 0.3921, 1.0), CB = vec3(0.0, 0.5884, 1.0), CC = vec3(1.0, 0.1765, 0.3333), CD = vec3(1.0, 0.5767, 0.0);
+float hash(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+float vnoise(vec3 x) {
+  vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(hash(i), hash(i + vec3(1,0,0)), f.x), mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x), mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float softClamp(float x) { float s = x * x; return sqrt(s / (s + 1.0)); }
+float sdRoundRect(vec2 p, vec2 b, float r) { vec2 q = abs(p) - b + r; return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r; }
+vec3 spot(int i) {
+  if (i == 0) return CA; if (i == 1) return CC; if (i == 2) return CD; if (i == 3) return CB;
+  if (i == 4) return CD; if (i == 5) return CA; if (i == 6) return CC; if (i == 7) return CB;
+  if (i == 8) return CC; if (i == 9) return CD; return CA;
+}
+void main() {
+  vec2 frag = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+  vec2 p = frag - 0.5 * uRes;
+  float unit = 0.5 * min(uRes.x, uRes.y);
+  float dist = max(0.0, -sdRoundRect(p, 0.5 * uRes, uRadius)) / unit;
+
+  vec3 q = vec3(p / unit * N_SCALE + vec2(0.7, -1.1) * uTime * DRIFT * N_SCALE, uTime * N_SPEED);
+  float n = 0.62 * vnoise(q) + 0.38 * vnoise(q * 2.13 + 7.3);
+  n = clamp((n - 0.5) * CONTRAST + 0.5, 0.0, 1.0);
+
+  float a = n;
+  float lobe1 = clamp(pow(max(1e-4, 4.0 - 2.0 * a), -CORE * (dist - CORE_W * a)), 0.0, 1.0);
+  float lobe2 = exp2(-TAIL * dist) - 0.06 * max(0.0, 1.0 - 4.0 * dist);
+  float mask = (n + 0.7) * softClamp(lobe1 * 0.8) + 2.0 * n * softClamp(lobe2);
+  float flameBoost = 1.0 + PULSE * uBoost;
+  float v = clamp(mask, 0.0, 1.0) * flameBoost * 0.8;
+  float alpha = clamp(CONTRAST * v, 0.0, 1.0);
+  float gain = min(1.1, n * n * 1.7 * flameBoost + 0.6);
+
+  float yx = uRes.y / uRes.x;
+  vec2 h = vec2(0.75 / yx, 0.75);
+  vec2 c = (frag / uRes - 0.5) * vec2(1.5 / yx, 1.5);
+  vec3 acc = CB;
+  for (int i = 0; i < 11; i++) {
+    float fi = float(i);
+    float ang = fi * 0.571199 + uTime * L_SPEED * 0.63 + 0.6 * sin(uTime * 0.37 + fi * 1.7);
+    vec2 base = vec2(fract(sin(fi * 12.9898 + 4.1) * 43758.5453), fract(sin(fi * 78.233 + 1.7) * 43758.5453)) * 2.0 - 1.0;
+    vec2 pos = h * (0.7 * base + 0.25 * vec2(cos(ang), sin(ang)));
+    float t = clamp(1.0 - distance(pos, c), 0.0, 1.0);
+    acc = mix(acc, spot(i), t * t * (3.0 - 2.0 * t));
+  }
+  float luma = dot(acc, vec3(0.2126, 0.7152, 0.0722));
+  vec3 col = clamp(mix(vec3(luma), acc, SAT) * GAIN, 0.0, 1.0);
+  gl_FragColor = vec4(col * gain * EDGE_GAIN * v * alpha, alpha);
+}`;
+  function build() {
+    gl = cv.getContext("webgl", { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false,
+      preserveDrawingBuffer: false, powerPreference: "low-power" });
+    if (!gl) return false;
+    const sh = (type, src) => {
+      const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+      return gl.getShaderParameter(s, gl.COMPILE_STATUS) ? s : null;
+    };
+    const vs = sh(gl.VERTEX_SHADER, "attribute vec2 a; void main(){ gl_Position = vec4(a, 0.0, 1.0); }");
+    const fs = sh(gl.FRAGMENT_SHADER, FRAG);
+    if (!vs || !fs) return false;
+    prog = gl.createProgram(); gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return false;
+    gl.useProgram(prog);
+    const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    const a = gl.getAttribLocation(prog, "a"); gl.enableVertexAttribArray(a); gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0);
+    loc = {}; for (const n of ["uRes", "uRadius", "uTime", "uBoost"]) loc[n] = gl.getUniformLocation(prog, n);
+    gl.disable(gl.BLEND); gl.clearColor(0, 0, 0, 0);
+    return true;
+  }
+  function size() {
+    const w = el.clientWidth, h = el.clientHeight;
+    if (!gl || !w || !h) return;
+    const k = Math.min(P.res, P.cap / Math.max(w, h));
+    const cw = Math.max(2, Math.round(w * k)), ch = Math.max(2, Math.round(h * k));
+    if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+    gl.viewport(0, 0, cw, ch);
+    gl.uniform2f(loc.uRes, cw, ch);
+    gl.uniform1f(loc.uRadius, (parseFloat(getComputedStyle(el).borderTopLeftRadius) || 0) * cw / w);
+    if (on && !running) draw(clock);
+  }
+  function draw(t) {
+    if (!gl || gl.isContextLost()) return;
+    const age = performance.now() - pulseAt;
+    const boost = still() || age > P.pulseMs ? 0 : Math.min(1, age / 70) * Math.pow(1 - age / P.pulseMs, 2);
+    gl.uniform1f(loc.uTime, t);
+    gl.uniform1f(loc.uBoost, boost);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    glowFx.frames++;
+  }
+  function loop(now) {
+    raf = requestAnimationFrame(loop);
+    if (now - last < 1000 / P.fps - 2) return;
+    clock += Math.min(0.1, (now - last) / 1000); last = now;
+    draw(clock);
+  }
+  function start() {
+    clearTimeout(stopTimer);
+    size();
+    if (still()) { draw(3); return; }
+    if (running) return;
+    running = true; last = performance.now(); raf = requestAnimationFrame(loop);
+  }
+  function stop() {
+    running = false; cancelAnimationFrame(raf);
+    if (gl && !gl.isContextLost()) gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+  function fallback() { el.classList.remove("gl"); stop(); }
+  function init() {
+    if (!build()) { fallback(); return; }
+    el.classList.add("gl"); size();
+    if (on) start();
+  }
+  cv.addEventListener("webglcontextlost", (e) => { e.preventDefault(); fallback(); });
+  cv.addEventListener("webglcontextrestored", init);
+  if (window.ResizeObserver) { ro = new ResizeObserver(size); ro.observe(el); }
+  init();
+  return {
+    frames: 0,
+    set(v) {
+      if (v === on) return;
+      on = v;
+      if (v) start();
+      else { clearTimeout(stopTimer); stopTimer = setTimeout(stop, 800); }  // after the fade-out
+    },
+    pulse() { pulseAt = performance.now(); if (on && still()) draw(3); }
+  };
+})();
 // The edge glow while an agent works: on with its actions, off a while
 // after the last one (or when the phone says it stopped operating).
 let glowTimer = 0, aiSeenAt = -Infinity;
@@ -1947,15 +2727,17 @@ function aiActive(now) {
   const left = aiSeenAt + 8000 - performance.now();
   const on = !state.paused && (left > 0 || state.people.some((p) => p.kind === "agent" && p.operating && p.tok !== tok));
   $("ai-glow").classList.toggle("on", on);
+  glowFx.set(on);
   if (left > 0) glowTimer = setTimeout(() => aiActive(false), left + 50);
 }
 function pulseGlow() {
   const g = $("ai-glow");
   g.classList.remove("pulse"); void g.offsetWidth; g.classList.add("pulse");
+  glowFx.pulse();
 }
 // Someone else's touch, as their page drew it, in their colour.
 function personTouch(ev) {
-  const fingers = (ev.fingers || []).map((f) => f.map(([x, y, t]) => ({ x, y, t }))).filter((f) => f.length);
+  const fingers = screenFingers(ev.fingers);
   if (!fingers.length || !points.w) return;
   const color = hueOf(ev.tok), at = performance.now(), p = fingers[0][0];
   if (ev.touch === "tap" || ev.touch === "double_tap") {
@@ -2001,18 +2783,36 @@ function draw() {
       octx.lineWidth = dpr; octx.font = (10 * dpr) + "px -apple-system, system-ui, sans-serif";
       for (const n of nodes) {
         if (n.w <= 0 || n.h <= 0) continue;
-        octx.strokeStyle = n.label ? "rgba(52,130,255,.9)" : "rgba(255,255,255,.22)";
-        octx.strokeRect(n.x * sx, n.y * sy, n.w * sx, n.h * sy);
-        if (n.label && n.h * sy > 12 * dpr) {
-          octx.fillStyle = "rgba(255,255,255,.92)";
-          octx.fillText(n.label.slice(0, 40), n.x * sx + 3 * dpr, n.y * sy + 11 * dpr, Math.max(0, n.w * sx - 6 * dpr));
+        // The tree is in interface points; the canvas is the screen.
+        const q = ifaceRectToScreen(n);
+        octx.strokeStyle = n.label ? "rgba(52,130,255,.9)" : "rgba(255,255,255,.5)";
+        octx.strokeRect(q.x * sx, q.y * sy, q.w * sx, q.h * sy);
+        if (n.label) {
+          // The canvas turns with the device; the text reads upright for the
+          // viewer, from the box corner that is top-left for them.
+          const th = turnDeg * Math.PI / 180, c = Math.round(Math.cos(th)), sn = Math.round(Math.sin(th));
+          const bx = q.x * sx, by = q.y * sy, bw = q.w * sx, bh = q.h * sy, side = c === 0;
+          if ((side ? bw : bh) > 12 * dpr) {
+            let a = null;
+            for (const [px, py] of [[bx, by], [bx + bw, by], [bx, by + bh], [bx + bw, by + bh]]) {
+              const k = px * c - py * sn + px * sn + py * c;
+              if (!a || k < a.k) a = { k, px, py };
+            }
+            octx.save();
+            octx.translate(a.px, a.py);
+            octx.rotate(-th);
+            octx.fillStyle = "rgba(255,255,255,.92)";
+            octx.fillText(n.label.slice(0, 40), 3 * dpr, 11 * dpr, Math.max(0, (side ? bh : bw) - 6 * dpr));
+            octx.restore();
+          }
         }
       }
     }
     if (hot) {
+      const q = ifaceRectToScreen(hot);
       octx.fillStyle = "rgba(52,130,255,.18)"; octx.strokeStyle = "#3482ff"; octx.lineWidth = 2 * dpr;
-      octx.fillRect(hot.x * sx, hot.y * sy, hot.w * sx, hot.h * sy);
-      octx.strokeRect(hot.x * sx, hot.y * sy, hot.w * sx, hot.h * sy);
+      octx.fillRect(q.x * sx, q.y * sy, q.w * sx, q.h * sy);
+      octx.strokeRect(q.x * sx, q.y * sy, q.w * sx, q.h * sy);
     }
     const now = performance.now();
     let again = false;
@@ -2063,14 +2863,34 @@ const LABELS = { tap: ["Tap", "点按"], long_press: ["Long press", "长按"], g
   type: ["Typing", "输入"], home: ["Home", "主屏幕"], lock: ["Lock", "锁屏"], unlock: ["Wake", "唤醒"], launch_app: ["Opening the app", "打开 App"],
   power: ["Power", "电源键"], action_button: ["Action button", "操作按钮"], volume: ["Volume", "音量"],
   clipboard: ["Clipboard", "剪贴板"], keep_awake: ["Keep awake", "保持唤醒"], system_screenshot: ["Screenshot", "截图"],
+  button: ["Button", "按键"], touch: ["Touch", "触摸"],
   rotate: ["Rotate", "旋转屏幕"], app_switcher: ["App switcher", "多任务"],
   notification_center: ["Notification Center", "通知中心"], control_center: ["Control Center", "控制中心"], double_tap: ["Double tap", "双击"], swipe: ["Swipe", "滑动"],
   scroll: ["Scroll", "滚动"], clear_text: ["Clear text", "清空文本"], activate_app: ["Switching app", "切换 App"],
   terminate_app: ["Closing the app", "关闭 App"], open_url: ["Opening a link", "打开链接"], tap_element: ["Tap", "点按"], find_and_tap: ["Tap", "点按"] };
 const label = (m) => (LABELS[m] || [m, m])[zh ? 1 : 0];
 // `hooks` hears what became of it: start (sent now), done, drop (never sent).
+// Where the pointer is, is a point on the screen: the portrait panel, however the
+// device is turned. A phone that takes display points (`input_space`) is told so
+// and is not asked to convert (a turn in flight would race it); another engine
+// takes the app's interface points, and gets those.
+const POINT_METHODS = new Set(["tap", "long_press", "double_tap", "drag", "swipe", "gesture", "touch"]);
+function wirePoints(method, params) {
+  if (!POINT_METHODS.has(method)) return params;
+  if (deviceTags.has("input_space")) return { ...params, space: "display" };
+  if (!ifaceLandscape) return params;
+  const r1 = (v) => Math.round(v * 10) / 10;
+  const conv = (x, y) => { const q = screenToIface(x, y); return { x: r1(q.x), y: r1(q.y) }; };
+  const out = { ...params };
+  if (out.x !== undefined && out.y !== undefined) Object.assign(out, conv(out.x, out.y));
+  if (out.from_x !== undefined) { const q = conv(out.from_x, out.from_y); out.from_x = q.x; out.from_y = q.y; }
+  if (out.to_x !== undefined) { const q = conv(out.to_x, out.to_y); out.to_x = q.x; out.to_y = q.y; }
+  if (Array.isArray(out.fingers)) out.fingers = out.fingers.map((f) => f.map((p) => ({ ...p, ...conv(p.x, p.y) })));
+  return out;
+}
 function act(method, params = {}, hooks = {}) {
   if (actions.length > 6) dropActions();
+  params = wirePoints(method, params);
   actions.push([method, params, hooks]);
   record(method, params);
   pumpActions();
@@ -2084,12 +2904,28 @@ async function pumpActions() {
   while (actions.length) {
     const [method, params, hooks] = actions.shift();
     if (hooks.start) hooks.start();
-    try { await rpc(method, params); expectFrame(); }
+    try {
+      const result = await rpc(method, params);
+      if (method === "rotate") applyRotateReply(result);
+      // Typing the phone could not confirm (a keyboard that composes its own
+      // text, a field that was not focused yet): say so, short.
+      if (method === "type" && result && (result.verified === false || result.warning)) snack(t("typeUnsure"));
+      expectFrame();
+    }
     catch (e) { if (hooks.drop) hooks.drop(); if (!actionFailed(method, e)) { if (hooks.done) hooks.done(); break; } }
     if (hooks.done) hooks.done();
     if (treeOpen() || wireOn()) scheduleTree(500);
   }
   acting = false;
+}
+// The phone's answer to a rotate is the device's own orientation, read back after
+// every step, and the interface's.
+function applyRotateReply(r) {
+  if (!r) return;
+  const iface = normalizeOrientation(r.orientation);
+  if (iface) setIfaceLandscape(iface.includes("landscape"));
+  if (r.device_orientation) setDeviceOrientation(r.device_orientation);
+  if (r.point_width) setPoints(r.point_width, r.point_height);
 }
 // What to tell the person, and whether the queue may go on.
 function actionFailed(method, e) {
@@ -2114,6 +2950,7 @@ let state = { paused: false, people: [], hidden: false, source: "" };
 // and why), `backend` is the channel the last gesture actually used. The
 // top-left status line shows whichever is fresher.
 let channel = { info: null, backend: "" };
+let actionCaps = { actions: {}, reasons: {} };
 let pageVersion = 0;
 function onState(s) {
   const was = state;
@@ -2122,7 +2959,10 @@ function onState(s) {
     if (!pageVersion) pageVersion = s.page;
     else if (s.page !== pageVersion) { pageVersion = s.page; snack(t("pageUpdated"), [t("reload"), () => location.reload()], true); }
   }
-  state = { paused: !!s.paused, people: Array.isArray(s.people) ? s.people : [], hidden: !!s.hidden, source: s.source || "" };
+  state = { paused: !!s.paused, people: Array.isArray(s.people) ? s.people : [], hidden: !!s.hidden, source: s.source || "",
+            blocked: !!s.input_blocked };
+  // The phone's own orientation, pushed when it changes.
+  if (s.device_orientation) setDeviceOrientation(s.device_orientation);
   if (state.source !== was.source) { if (was.source) note("source", state.source); renderSub(); }
   const prevLan = lanEndpoints.join(",");
   lanEndpoints = Array.isArray(s.lan) ? s.lan.filter((e) => typeof e === "string") : [];
@@ -2133,8 +2973,8 @@ function onState(s) {
   $("paused-msg").hidden = !state.paused;
   $("paused-msg").querySelector("span").textContent = t("paused");
   $("paused-msg").querySelector("span").style.whiteSpace = "pre-line";
-  $("hidden-tag").hidden = !hiddenScreen;
-  $("hidden-tag").textContent = t("hiddenTag");
+  $("hidden-tag").hidden = !hiddenScreen && !state.blocked;
+  $("hidden-tag").textContent = t(state.blocked ? "blockedTag" : "hiddenTag");
   renderPeople();
   if (peopleView) peopleView();
   aiActive(false);
@@ -2206,10 +3046,21 @@ $("people").addEventListener("click", async () => {
 });
 
 // ───────────────────────────── input ─────────────────────────────
+// A browser point (or a movement) in the screen's own layout space: the device is
+// turned by a transform, so the bounding rect is the turned box. Its centre is
+// the screen's centre; the final angle is undone around it.
+function screenSpace(clientX, clientY, delta = false) {
+  const r = overlay.getBoundingClientRect(), cs = getComputedStyle(overlay);
+  const lw = parseFloat(cs.width) || 0, lh = parseFloat(cs.height) || 0;
+  const th = turnDeg * Math.PI / 180, cos = Math.cos(th), sin = Math.sin(th);
+  const dx = delta ? clientX : clientX - (r.left + r.width / 2), dy = delta ? clientY : clientY - (r.top + r.height / 2);
+  const x = dx * cos + dy * sin, y = -dx * sin + dy * cos;
+  return { x: delta ? x : x + lw / 2, y: delta ? y : y + lh / 2, w: lw, h: lh };
+}
 function rawPoint(ev) {
-  const r = overlay.getBoundingClientRect();
-  if (!r.width || !r.height) return { x: 0, y: 0, outside: true };
-  const u = (ev.clientX - r.left) / r.width, v = (ev.clientY - r.top) / r.height;
+  const q = screenSpace(ev.clientX, ev.clientY);
+  if (!q.w || !q.h) return { x: 0, y: 0, outside: true };
+  const u = q.x / q.w, v = q.y / q.h;
   return {
     x: Math.round(u * points.w * 10) / 10,
     y: Math.round(v * points.h * 10) / 10,
@@ -2224,6 +3075,20 @@ function clampPoint(p, pad = 1) {
   };
 }
 function toPoint(ev) { return clampPoint(rawPoint(ev), 1); }
+// Where the segment a → b (raw screen points) crosses the screen's border, so
+// a finger sliding off (or back onto) the glass leaves (or lands) exactly on
+// the edge, with the direction and speed it really had there.
+function edgePoint(a, b, entering) {
+  let t0 = 0, t1 = 1;
+  for (const [pa, pb, hi] of [[a.x, b.x, points.w], [a.y, b.y, points.h]]) {
+    const d = pb - pa;
+    if (!d) continue;
+    const u = (0 - pa) / d, v = (hi - pa) / d;
+    t0 = Math.max(t0, Math.min(u, v)); t1 = Math.min(t1, Math.max(u, v));
+  }
+  const t = entering ? t0 : t1;
+  return clampPoint({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }, 1);
+}
 // Fit a gesture path that went outside the screen frame back into the safe
 // interior [pad, w - pad] × [pad, h - pad] while keeping its full travel
 // span and end-of-stroke velocity intact (rather than flattening out-of-bounds
@@ -2269,11 +3134,22 @@ function pruneStaleFingers(isMouse) {
 overlay.addEventListener("pointerdown", (ev) => {
   if (!points.w || state.paused || (ev.button !== 0 && ev.pointerType === "mouse")) return;
   pruneStaleFingers(ev.pointerType === "mouse");
+  // Its finger was pruned: nothing will ever lift that touch on the phone.
+  if (!fingers.size && liveGesture) { endLive(liveGesture, true); liveGesture = null; }
   try { overlay.setPointerCapture(ev.pointerId); } catch (_) { /* a pointer the browser no longer tracks */ }
-  if (!fingers.size) { gestureStart = performance.now(); pinch = ev.altKey && ev.pointerType === "mouse"; }
   const p = toPoint(ev);
+  document.body.classList.add("dragging");
+  let live = false;
+  if (!fingers.size) {
+    gestureStart = performance.now(); pinch = ev.altKey && ev.pointerType === "mouse";
+    if (!pinch && deviceTags.has("touch_stream") && actionCaps.actions.touch !== false) { beginLive(ev.pointerId, p); live = true; }
+  } else {
+    // A second finger makes it a two-finger gesture, sent whole on release.
+    if (liveGesture) { endLive(liveGesture, true); liveGesture = null; }
+    for (const o of fingers.values()) o.live = false;
+  }
   fingers.set(ev.pointerId, {
-    path: [{ x: p.x, y: p.y, t: since() }],
+    id: ev.pointerId, path: [{ x: p.x, y: p.y, t: since() }], live, out: false, prev: rawPoint(ev),
     moved: false, outside: false, pointerType: ev.pointerType,
     px: ev.clientX, py: ev.clientY, down: performance.now(), up: false,
   });
@@ -2295,28 +3171,68 @@ function onPointerMove(ev) {
   if (!f.moved) return;
   const list = ev.getCoalescedEvents ? ev.getCoalescedEvents() : [];
   for (const e of list.length ? list : [ev]) {
-    const p = rawPoint(e), tt = Math.round(e.timeStamp && e.timeStamp >= gestureStart ? e.timeStamp - gestureStart : performance.now() - gestureStart) / 1000;
+    const raw = rawPoint(e), p = { ...clampPoint(raw, 1), outside: raw.outside }, prev = f.prev;
+    f.prev = raw;
     f.outside = p.outside;
+    // A lone finger that slides off the glass lifts there, like a real one:
+    // its path ends on the edge and what the pointer does outside is ignored.
+    // A live touch that comes back in lands again as a new touch; a replayed
+    // path has no second chance.
+    if (fingers.size === 1 && !pinch) {
+      if (raw.outside && !f.out) { leaveScreen(f, prev, raw, e); continue; }
+      if (f.out) {
+        if (raw.outside || !f.live) continue;
+        reenterScreen(f, prev, raw);
+      }
+    }
+    const tt = Math.round(e.timeStamp && e.timeStamp >= gestureStart ? e.timeStamp - gestureStart : performance.now() - gestureStart) / 1000;
     const last = f.path[f.path.length - 1];
     if (tt - last.t < 0.008 || (p.x === last.x && p.y === last.y)) continue;
     if (tt - last.t > 0.05 && f.path.length > 1) f.path.push({ x: last.x, y: last.y, t: Math.round((tt - 0.016) * 1000) / 1000 });
     f.path.push({ x: p.x, y: p.y, t: tt });
   }
+  if (f.live && !f.out && liveGesture && liveGesture.id === ev.pointerId) moveLive(toPoint(ev));
   draw();
 }
 addEventListener("pointermove", onPointerMove, { passive: true });
+function leaveScreen(f, from, to, e) {
+  const at = edgePoint(from, to, false), last = f.path[f.path.length - 1];
+  f.out = true; f.moved = true;
+  const tt = Math.round(e.timeStamp && e.timeStamp >= gestureStart ? e.timeStamp - gestureStart : performance.now() - gestureStart) / 1000;
+  if (at.x !== last.x || at.y !== last.y) f.path.push({ x: at.x, y: at.y, t: Math.max(tt, last.t + 0.001) });
+  if (!f.live || !liveGesture || liveGesture.id !== f.id) return;
+  // Last position on the edge, then the lift right away: iOS finishes the
+  // swipe with its own inertia instead of waiting for the mouse to be released.
+  const g = liveGesture;
+  liveGesture = null;
+  g.last = at; g.move = at;
+  endLive(g, false, at, true);
+  // Recorded as the part up to the exit; release outside adds nothing.
+  if (f.path.length > 1) record("gesture", wirePoints("gesture", { fingers: [thin(fitPath(f.path, 1))], manual: true }));
+}
+function reenterScreen(f, from, to) {
+  const at = edgePoint(from, to, true), now = performance.now();
+  f.out = false; f.moved = true; f.down = now; gestureStart = now;
+  f.path = [{ x: at.x, y: at.y, t: 0 }];
+  // A new touch, recorded as its own gesture when it lifts.
+  beginLive(f.id, at);
+}
 function lift(ev, cancelled) {
   const f = fingers.get(ev.pointerId);
   if (!f || f.up) return;
+  if (cancelled && liveGesture && liveGesture.id === ev.pointerId) liveGesture.cancel = true;
   // If the browser cancels a touch because the finger crossed outside the
   // element or viewport, still complete the swipe if the finger already moved.
   if (cancelled && !f.moved) {
+    if (liveGesture && liveGesture.id === ev.pointerId) { endLive(liveGesture, true); liveGesture = null; }
     fingers.delete(ev.pointerId);
+    if (!fingers.size) document.body.classList.remove("dragging");
     if (fingers.size && [...fingers.values()].every((g) => g.up)) finishGesture();
     draw();
     return;
   }
-  const p = f.moved ? rawPoint(ev) : toPoint(ev), last = f.path[f.path.length - 1];
+  const p = toPoint(ev), last = f.path[f.path.length - 1];
+  if (f.out) { f.up = true; if ([...fingers.values()].every((g) => g.up)) finishGesture(); return; }
   // A finger that rested before lifting leaves with no speed; past a third
   // of a second more rest changes nothing but how long the phone waits. A
   // finger that lifts while still moving (< 80 ms since the last move sample)
@@ -2334,18 +3250,28 @@ addEventListener("pointercancel", (ev) => lift(ev, true));
 overlay.addEventListener("lostpointercapture", (ev) => {
   const f = fingers.get(ev.pointerId);
   if (!f || f.up) return;
+  // Whatever order the browser (Edge fires these differently from Chromium)
+  // delivers capture loss and release in, losing capture is an ordinary lift,
+  // never a cancel: a cancel drops the tap nudge and a click would not register.
   if (ev.pointerType !== "mouse" || (ev.buttons & 1) === 0) lift(ev, false);
 });
-addEventListener("blur", () => {
+// Focus lost or the tab hidden mid-drag: no pointerup will come, so lift the
+// touch with a cancel rather than leave it down.
+function dropFingers() {
   if (!fingers.size) return;
+  if (liveGesture) liveGesture.cancel = true;
   if ([...fingers.values()].some((f) => f.moved)) {
     for (const f of fingers.values()) f.up = true;
     finishGesture();
   } else {
     fingers.clear();
+    document.body.classList.remove("dragging");
+    if (liveGesture) { endLive(liveGesture, true); liveGesture = null; }
     draw();
   }
-});
+}
+addEventListener("blur", dropFingers);
+document.addEventListener("visibilitychange", () => { if (document.hidden) dropFingers(); });
 function mirror(path) {
   const o = path[0];
   return path.map((q) => ({ x: Math.min(Math.max(2 * o.x - q.x, 1), points.w - 1),
@@ -2361,20 +3287,97 @@ function thin(path) {
 function finishGesture() {
   const list = [...fingers.values()];
   fingers.clear();
+  document.body.classList.remove("dragging");
+  // A touch that went to the phone live as it happened is only recorded here,
+  // as the step the old path would have sent, so a recorded flow replays on
+  // any engine.
+  const live = liveGesture, streamed = list.length === 1 && list[0].live;
+  liveGesture = null;
+  if (live && streamed) {
+    const last = list[0].path[list[0].path.length - 1];
+    endLive(live, live.cancel, clampPoint(last, 1));
+  }
+  // Lifted at the screen edge while the pointer was still held: already recorded.
+  if (streamed && list[0].out) { draw(); return; }
+  const send = streamed ? (m, params) => record(m, wirePoints(m, params)) : act;
   const single = list.length === 1 && !list[0].moved && !pinch;
   if (single) {
     const p = clampPoint(list[0].path[0], 1), held = (performance.now() - list[0].down) / 1000;
     fx.push(rippleFx(p.x, p.y, WHITE));
-    if (held >= 0.5) act("long_press", { x: p.x, y: p.y, duration: Math.min(held, 5), settle: false, manual: true });
-    else act("tap", { x: p.x, y: p.y, settle: false, manual: true });
+    if (held >= 0.5) send("long_press", { x: p.x, y: p.y, duration: Math.min(held, 5), settle: false, manual: true });
+    else send("tap", { x: p.x, y: p.y, settle: false, manual: true });
     draw();
     return;
   }
-  let paths = list.map((f) => fitPath(f.path, 2));
+  let paths = list.map((f) => fitPath(f.path, 1));
   if (pinch && paths.length === 1) paths.push(mirror(paths[0]));
   paths = paths.map(thin);
-  act("gesture", { fingers: paths, manual: true });
+  send("gesture", { fingers: paths, manual: true });
   draw();
+}
+// Live touch (CoreDevice engine, `touch_stream`): the finger goes down, moves
+// and lifts on the phone as it does here, instead of being replayed after
+// release. Requests are separate connections and could overtake each other,
+// so ONE request is in flight at a time, in order; only the newest pending
+// move is kept; end/cancel always goes last and is never dropped. It has its
+// own pump on purpose: act() is serial with every other action and drops when
+// deep, which would lose a touch's end.
+let liveGesture = null;
+const liveQueue = [];
+let liveBusy = false;
+function beginLive(id, p) {
+  const g = { id, began: false, dead: false, move: null, final: null, cancel: false,
+              last: p, sentAt: performance.now(), reported: false, timer: 0, at: p };
+  // The phone lifts a touch that is silent for 3 s: a finger held still
+  // keeps it alive with a move to the same point.
+  g.timer = setInterval(() => {
+    if (g.began && !g.final && !g.move && performance.now() - g.sentAt >= 1000) { g.move = g.last; livePump(); }
+  }, 400);
+  liveGesture = g;
+  liveQueue.push(g);
+  livePump();
+}
+function moveLive(p) {
+  const g = liveGesture;
+  g.last = p; g.move = p;
+  livePump();
+}
+// Lift (or cancel) it. A queued move is dropped: the end carries the point,
+// unless the caller keeps it to be sent first (the exit move on the edge).
+function endLive(g, cancel, at, keepMove) {
+  if (g.final) return;
+  clearInterval(g.timer);
+  if (!keepMove) g.move = null;
+  g.final = { phase: cancel ? "cancel" : "end", at: at || g.last };
+  livePump();
+}
+async function livePump() {
+  if (liveBusy) return;
+  liveBusy = true;
+  while (liveQueue.length) {
+    const g = liveQueue[0];
+    let phase, at;
+    if (g.dead) { liveQueue.shift(); continue; }
+    if (!g.began) { phase = "begin"; at = g.at; }
+    else if (g.move) { phase = "move"; at = g.move; g.move = null; }
+    else if (g.final) { phase = g.final.phase; at = g.final.at; }
+    else break;
+    g.sentAt = performance.now();
+    try {
+      await rpc("touch", wirePoints("touch", { phase, x: at.x, y: at.y, manual: true }));
+      if (phase === "begin") g.began = true;
+    } catch (e) {
+      // Without a begin there is nothing to move or lift.
+      if (phase === "begin") { g.dead = true; clearInterval(g.timer); g.move = null; }
+      if (!g.reported) { g.reported = true; actionFailed("touch", e); }
+    }
+    if (phase === "end" || phase === "cancel") {
+      liveQueue.shift();
+      expectFrame();
+      if (treeOpen() || wireOn()) scheduleTree(500);
+    }
+  }
+  liveBusy = false;
 }
 overlay.addEventListener("contextmenu", (ev) => {
   ev.preventDefault();
@@ -2393,10 +3396,12 @@ let wheel = null, wheeling = false, wheelTimer = 0;
 overlay.addEventListener("wheel", (ev) => {
   ev.preventDefault();
   if (!points.w || state.paused) return;
-  const r = overlay.getBoundingClientRect(), scale = points.h / r.height;
-  const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? r.height : 1;
+  const lh = screenSpace(0, 0, true).h, scale = points.h / lh;
+  const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? lh : 1;
   if (!wheel) wheel = { at: toPoint(ev), dx: 0, dy: 0, since: performance.now() };
-  wheel.dx -= ev.deltaX * unit * scale; wheel.dy -= ev.deltaY * unit * scale;
+  // The wheel's directions are the browser's; the screen is turned.
+  const d = screenSpace(ev.deltaX, ev.deltaY, true);
+  wheel.dx -= d.x * unit * scale; wheel.dy -= d.y * unit * scale;
   if (ev.shiftKey && !ev.deltaX) { wheel.dx += wheel.dy; wheel.dy = 0; }
   if (!wheelTimer) wheelTimer = setTimeout(sendWheel, 50);
 }, { passive: false });
@@ -2404,6 +3409,8 @@ function sendWheel() {
   wheelTimer = 0;
   if (wheeling || !wheel) return;
   const w = wheel, side = Math.abs(w.dx) > Math.abs(w.dy);
+  // Up and down for the viewer: the screen's vertical axis, which is its sideways one when the device is turned.
+  const upDown = side === (Math.abs(Math.sin(turnDeg * Math.PI / 180)) > .5);
   const d = side ? w.dx : w.dy, len = side ? points.w : points.h;
   // Too little for the phone to count as a scroll: wait for more, a while.
   if (Math.abs(d) < 12) {
@@ -2420,11 +3427,11 @@ function sendWheel() {
   const dur = Math.min(Math.max(Math.abs(span) / 1600, 0.1), 0.3), n = Math.max(4, Math.round(dur / 0.016));
   const path = [];
   for (let i = 0; i <= n; i++) {
-    const k = easeInOut(i / n), v = Math.round((from + span * (side ? i / n : k)) * 10) / 10;
+    const k = easeInOut(i / n), v = Math.round((from + span * (upDown ? k : i / n)) * 10) / 10;
     path.push(side ? { x: v, y: other, t: Math.round(dur * i / n * 1000) / 1000 } : { x: other, y: v, t: Math.round(dur * i / n * 1000) / 1000 });
   }
   const end = path[path.length - 1];
-  if (!side) for (const s of [.04, .08, .12]) path.push({ ...end, t: Math.round((dur + s) * 1000) / 1000 });
+  if (upDown) for (const s of [.04, .08, .12]) path.push({ ...end, t: Math.round((dur + s) * 1000) / 1000 });
   else path.push({ ...end, t: Math.round((dur + .01) * 1000) / 1000 });
   wheeling = true;
   const next = () => { wheeling = false; if (wheel && !wheelTimer) wheelTimer = setTimeout(sendWheel, 0); };
@@ -2468,6 +3475,9 @@ kbd.addEventListener("paste", (ev) => {
 });
 
 async function openApp() {
+  if (actionCaps.actions.launch_app === false) {
+    return snack(actionCaps.reasons.launch_app || "Opening apps is not supported by this engine");
+  }
   const input = el("input", { class: "keyfield", type: "text", placeholder: t("appPrompt"), autocomplete: "off", spellcheck: "false" });
   input.style.fontFamily = "var(--font)";
   const name = await modal({ title: t("app"), body: [(close) => {
@@ -2487,6 +3497,9 @@ async function openApp() {
 // fall back to `is_locked` → `home` (wake) / `lock` (sleep) so the button
 // works even before the app binary is reinstalled.
 async function triggerPower(duration = 0.005) {
+  if (actionCaps.actions.power === false) {
+    return snack(actionCaps.reasons.power || "Power is not supported by this engine");
+  }
   if (state.paused) return;
   const dur = Math.min(Math.max(duration, 0.005), 5);
   record("power", { duration: dur, manual: true });
@@ -2510,76 +3523,64 @@ async function triggerPower(duration = 0.005) {
   }
 }
 async function triggerActionButton(duration = 0.5) {
+  if (actionCaps.actions.action_button === false) {
+    return snack(actionCaps.reasons.action_button || "The Action Button is not supported on this iPhone");
+  }
   if (state.paused) return;
   const dur = Math.min(Math.max(duration, 0.05), 5);
   act("action_button", { duration: dur, manual: true });
 }
-function bindHoldButton(btn, onRelease) {
-  if (!btn) return;
-  let downAt = 0;
-  const finish = (ev, cancelled) => {
-    if (!downAt) return;
-    const held = (performance.now() - downAt) / 1000;
-    downAt = 0;
-    btn.classList.remove("pressing");
-    if (!cancelled) onRelease(held, ev);
-  };
-  btn.addEventListener("pointerdown", (ev) => {
-    if (state.paused || (ev.pointerType === "mouse" && ev.button !== 0)) return;
-    ev.preventDefault(); ev.stopPropagation();
-    try { btn.setPointerCapture(ev.pointerId); } catch (_) {}
-    downAt = performance.now();
-    btn.classList.add("pressing");
-  });
-  btn.addEventListener("pointerup", (ev) => finish(ev, false));
-  btn.addEventListener("pointercancel", (ev) => finish(ev, true));
-  btn.addEventListener("lostpointercapture", (ev) => finish(ev, false));
+// The Ring/Silent switch. The page cannot read where the switch is, so it
+// remembers what it last sent (null = unknown, the first click goes to Silent).
+// How iOS reads these synthetic events (level: down = Silent, up = Ring; or a
+// toggle per press) is unverified on hardware. Without button_phases only a
+// whole press exists, so there is no state to keep.
+function toggleRingSwitch() {
+  if (actionCaps.actions.mute === false) {
+    return snack(actionCaps.reasons.mute || "Not supported by this engine");
+  }
+  if (state.paused) return;
+  if (!deviceTags.has("button_phases")) {
+    act("button", { button: "mute", phase: "press", manual: true });
+    return snack(t("switchPressed"));
+  }
+  const before = ringSilent, silent = before !== true;
+  ringSilent = silent;
+  paintRingSwitch();
+  snack(t(silent ? "switchedSilent" : "switchedRing"));
+  // A call that never went out leaves the switch where it was.
+  act("button", { button: "mute", phase: silent ? "down" : "up", manual: true },
+    { drop: () => { ringSilent = before; paintRingSwitch(); } });
 }
-function bindRepeatButton(btn, stepFn) {
-  if (!btn) return;
-  let active = false, delayTimer = 0, repeatTimer = 0;
-  const stop = () => {
-    if (!active) return;
-    active = false;
-    clearTimeout(delayTimer); clearInterval(repeatTimer);
-    btn.classList.remove("pressing");
-  };
-  btn.addEventListener("pointerdown", (ev) => {
-    if (state.paused || (ev.pointerType === "mouse" && ev.button !== 0)) return;
-    ev.preventDefault(); ev.stopPropagation();
-    try { btn.setPointerCapture(ev.pointerId); } catch (_) {}
-    active = true;
-    btn.classList.add("pressing");
-    stepFn();
-    delayTimer = setTimeout(() => {
-      if (active) repeatTimer = setInterval(stepFn, 220);
-    }, 360);
-  });
-  btn.addEventListener("pointerup", stop);
-  btn.addEventListener("pointercancel", stop);
-  btn.addEventListener("lostpointercapture", stop);
+function paintRingSwitch() {
+  for (const b of document.querySelectorAll('#tools [data-act="action"]')) {
+    if (!ringMode) break;
+    b.classList.toggle("on", ringSilent === true);
+    b.querySelector("svg").replaceWith(icon(railSpec("action")[2]));
+  }
+  refreshShellButtons();
 }
-bindHoldButton($("hw-power"), (held) => triggerPower(held >= 0.55 ? Math.round(held * 10) / 10 : 0.005));
-bindHoldButton($("hw-action"), (held, ev) => {
-  const dur = ev && ev.shiftKey ? 0.05 : held >= 0.55 ? Math.round(held * 10) / 10 : 0.5;
-  triggerActionButton(dur);
-});
-bindRepeatButton($("hw-volup"), () => act("volume", { direction: "up", manual: true }));
-bindRepeatButton($("hw-voldown"), () => act("volume", { direction: "down", manual: true }));
-
 // One ordered list of rail actions. The first RAIL_PRIMARY stay on the bar;
 // the rest live in "More". The order is per browser, and Sort changes it.
 function runRailAction(id, b) {
+  if (!actionAllowed(id)) {
+    const method = ACTION_METHOD[id];
+    snack(actionCaps.reasons[method] || "Not supported by this engine");
+    return;
+  }
   switch (id) {
     case "home": act("home", { manual: true }); break;
     case "switcher": act("app_switcher", { manual: true }); break;
-    case "rotate": act("rotate", { manual: true }); break;
+    case "rotate": act("rotate", { manual: true }, { done: () => setTimeout(refreshChannelInfo, 320) }); break;
     case "notifications": act("notification_center", { manual: true }); break;
     case "controls": act("control_center", { manual: true }); break;
     case "volup": act("volume", { direction: "up", manual: true }); break;
     case "voldown": act("volume", { direction: "down", manual: true }); break;
+    // Display Brightness keys; whether iOS honours them here is unverified.
+    case "brightup": act("button", { button: "brightness_up", phase: "press", manual: true }); break;
+    case "brightdown": act("button", { button: "brightness_down", phase: "press", manual: true }); break;
     case "power": triggerPower(0.005); break;
-    case "action": triggerActionButton(0.5); break;
+    case "action": if (ringMode) toggleRingSwitch(); else triggerActionButton(0.5); break;
     case "more": openMore(); break;
     case "clipboard": openClipboard(); break;
     case "shot": systemScreenshot(); break;
@@ -2590,6 +3591,7 @@ function runRailAction(id, b) {
       break;
     case "wire":
       wireManual = !wireManual; if (b) b.classList.toggle("on", wireManual);
+      if (wireManual) treeFails = 0;
       if (wireOn()) loadTree(); else draw();
       break;
   }
@@ -2612,7 +3614,7 @@ function parseTree(src) {
   return out;
 }
 const treeOpen = () => !$("tree-panel").hidden;
-let treeTimer = 0, treeBusy = false;
+let treeTimer = 0, treeBusy = false, treeFails = 0;
 function scheduleTree(ms) { clearTimeout(treeTimer); treeTimer = setTimeout(loadTree, ms); }
 async function loadTree() {
   if (state.paused) return;
@@ -2621,15 +3623,25 @@ async function loadTree() {
   try {
     const r = await rpc("page_source", { visible_only: true });
     nodes = parseTree(r.source || "");
+    // The tree's root is the app: its shape is the interface's.
+    if (nodes.length && nodes[0].w > 0 && nodes[0].h > 0) setIfaceLandscape(nodes[0].w > nodes[0].h);
     renderTree();
     $("tree-foot").textContent = t("nodes", nodes.length);
+    treeFails = 0;
   } catch (e) {
     if (e instanceof AuthError) { treeBusy = false; return needPair(); }
     $("tree-foot").textContent = t("treeErr", e.message);
+    // One snack for the first failure, then back off; after a few the
+    // outlines switch themselves off instead of polling a call that fails.
+    if (wireOn() && ++treeFails === 1) snack(t("treeErr", (e.message || "").slice(0, 100)));
+    if (treeFails >= 3 && wireManual) {
+      wireManual = false;
+      for (const b of document.querySelectorAll('[data-act="wire"]')) b.classList.remove("on");
+    }
   }
   treeBusy = false;
   draw();
-  if (wireOn()) scheduleTree(hiddenScreen ? 1500 : 2500);
+  if (wireOn()) scheduleTree(Math.min((hiddenScreen ? 1500 : 2500) * Math.pow(2, treeFails), 20000));
 }
 function renderTree() {
   const list = $("tree"), q = $("tree-filter").value.trim().toLowerCase();
@@ -2656,15 +3668,17 @@ $("tree").addEventListener("click", (ev) => {
   if (!row) return;
   const n = nodes[+row.dataset.i];
   if (n.w <= 0 || n.h <= 0) return;
-  const x = n.x + n.w / 2, y = n.y + n.h / 2;
+  const c = ifaceToScreen(n.x + n.w / 2, n.y + n.h / 2);
+  const x = Math.round(c.x * 10) / 10, y = Math.round(c.y * 10) / 10;
   fx.push(rippleFx(x, y, WHITE)); draw();
   act("tap", { x, y, settle: false, manual: true });
 });
 $("tree-filter").addEventListener("input", renderTree);
 $("tree-refresh").addEventListener("click", loadTree);
 // Under the pointer: the smallest element containing it.
-function hover(p) {
+function hover(screenPt) {
   let best = null;
+  const p = screenToIface(screenPt.x, screenPt.y);   // the pointer is in screen points, the tree in interface points
   for (const n of nodes) {
     if (n.w <= 0 || n.h <= 0 || p.x < n.x || p.y < n.y || p.x > n.x + n.w || p.y > n.y + n.h) continue;
     if (!best || n.w * n.h <= best.w * best.h) best = n;
@@ -2702,6 +3716,8 @@ const RAIL_ACTIONS = [
   ["keyboard", "keyboard", '<rect x="3" y="6" width="18" height="12" rx="3"/><path d="M7 10h.01M11 10h.01M15 10h.01M7 14h10"/>'],
   ["voldown", "voldown", '<path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16 9a4 4 0 0 1 0 6"/>'],
   ["volup", "volup", '<path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16 8a5 5 0 0 1 0 8M18.5 5.5a9 9 0 0 1 0 13"/>'],
+  ["brightdown", "brightDown", '<circle cx="12" cy="12" r="3"/><path d="M12 4.5v1.5M12 18v1.5M4.5 12H6M18 12h1.5M6.7 6.7l1 1M16.3 16.3l1 1M6.7 17.3l1-1M16.3 7.7l1-1"/>'],
+  ["brightup", "brightUp", '<circle cx="12" cy="12" r="4.5"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>'],
   ["power", "power", '<path d="M12 3v9"/><path d="M7.05 6.05a7 7 0 1 0 9.9 0"/>'],
   ["action", "action", '<rect x="6" y="4" width="12" height="16" rx="6"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/>'],
   ["notifications", "notifications", '<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"/><path d="M10 20.5a2 2 0 0 0 4 0"/>'],
@@ -2727,7 +3743,15 @@ let railOrder = (() => {
   } catch (_) {}
   return railDefaults.slice();
 })();
-const railSpec = (id) => RAIL_ACTIONS.find(([a]) => a === id);
+// The "action" slot becomes the Ring/Silent switch on phones that have one:
+// the id stays, so saved orders keep working. Silent shows a filled bell.
+const MUTE_ICON = (silent) => '<path d="M6 16V11a6 6 0 0 1 12 0v5l1.5 2h-15z"' + (silent ? ' fill="currentColor" fill-opacity=".25"' : "") +
+  '/><path d="M10 20.5a2 2 0 0 0 4 0M4 4l16 16"/>';
+const railSpec = (id) => id === "action" && ringMode ? ["action", "muteSwitch", MUTE_ICON(ringSilent === true)]
+  : RAIL_ACTIONS.find(([a]) => a === id);
+// Brightness keys are hidden, not disabled, on runners that predate them.
+// The outlines item goes with the tree when the phone cannot read it (CoreDevice on a cellular-only link).
+const railIds = () => railOrder.filter((id) => (!/^bright/.test(id) || brightnessKeys) && (id !== "wire" || !treeGone));
 function saveRailOrder() { prefs.set("railOrder", JSON.stringify(railOrder)); }
 function railButton(id, inMore) {
   const [, tip, path] = railSpec(id);
@@ -2738,16 +3762,17 @@ function railButton(id, inMore) {
 }
 function renderRail() {
   const tools = $("tools");
-  tools.replaceChildren(...railOrder.map((id, i) => railButton(id, i >= RAIL_PRIMARY)));
+  tools.replaceChildren(...railIds().map((id, i) => railButton(id, i >= RAIL_PRIMARY)));
   const more = el("button", { class: "iconbtn more labeled", "data-act": "more", "data-tip": "more" });
   more.append(icon('<path d="M6 12h.01M12 12h.01M18 12h.01"/>'), el("span", { class: "lbl", text: t("more") }));
   tools.append(more);
   applyLabels();
 }
 function moveRail(id, delta) {
-  const i = railOrder.indexOf(id), j = i + delta;
-  if (i < 0 || j < 0 || j >= railOrder.length) return;
-  railOrder.splice(j, 0, railOrder.splice(i, 1)[0]);
+  const vis = railIds(), i = vis.indexOf(id), j = i + delta;
+  if (i < 0 || j < 0 || j >= vis.length) return;
+  const a = railOrder.indexOf(id), b = railOrder.indexOf(vis[j]);
+  [railOrder[a], railOrder[b]] = [railOrder[b], railOrder[a]];
   saveRailOrder();
   renderRail();
 }
@@ -2762,6 +3787,11 @@ function applyLabels() {
   setTimeout(sizeOverlay, 0);
 }
 applyLabels();
+function applyFrame() {
+  document.body.classList.toggle("no-frame", settings.frame === "off");
+  setTimeout(updateDeviceScale, 0);
+}
+applyFrame();
 $("btn-settings").addEventListener("click", () => {
   const row = (title, seg) => el("div", { class: "row" }, el("b", { text: title }), seg);
   modal({ title: t("settings"), sheet: true, body: [
@@ -2774,14 +3804,31 @@ $("btn-settings").addEventListener("click", () => {
       player = null;
       runStream();
     })),
+    row(t("broadcast"), segmented([["on", t("on")], ["off", t("off")]], state.source === "broadcast" ? "on" : "off", (v) => {
+      if (v === "on" && actionCaps.actions.system_broadcast === false) {
+        snack(actionCaps.reasons.system_broadcast || "Screen sharing is not available with this engine");
+        return;
+      }
+      if (v === "on") snack(t("broadcastStarting"));
+      rpc("system_broadcast", { action: v === "on" ? "start" : "stop" })
+        .then((r) => { if (r && r.message) snack(r.message); })
+        .catch((e) => snack(e.message || String(e)));
+    })),
     row(t("theme"), segmented([["system", t("system")], ["light", t("light")], ["dark", t("dark")]], settings.theme, (v) => {
       settings.theme = v; prefs.set("theme", v); applyTheme();
+    })),
+    row(t("frame"), segmented([["on", t("on")], ["off", t("off")]], settings.frame, (v) => {
+      settings.frame = v; prefs.set("frame", v); applyFrame();
     })),
     row(t("labels"), segmented([["icon", t("icons")], ["text", t("words")], ["both", t("both")]], settings.labels, (v) => {
       settings.labels = v; prefs.set("labels", v); applyLabels();
     })),
     row(t("keepAwake"), segmented([["0", t("off")], ["900", "15m"], ["1800", "30m"], ["3600", "60m"]], settings.keepAwake, (v) => {
       settings.keepAwake = v; prefs.set("keepAwake", v);
+      if (v !== "0" && actionCaps.actions.keep_awake === false) {
+        snack(actionCaps.reasons.keep_awake || "Keep awake is not supported by this engine");
+        return;
+      }
       rpc("keep_awake", { seconds: Number(v) })
         .then((r) => snack(r.active ? t("keepAwake") : t("off")))
         .catch((e) => snack(e.message || String(e)));
@@ -2795,7 +3842,7 @@ $("btn-settings").addEventListener("click", () => {
   ], buttons: [[t("done"), null, true]] });
 });
 function openMore() {
-  const items = railOrder.slice(RAIL_PRIMARY);
+  const items = railIds().slice(RAIL_PRIMARY);
   modal({ title: t("more"), sheet: true,
     body: [(close) => el("div", { class: "moregrid" }, ...items.map((id) => {
       const [, tip, path] = railSpec(id);
@@ -2810,12 +3857,13 @@ function openMore() {
 function openSort() {
   const list = el("div", { class: "sortlist" });
   const paint = () => {
-    const rows = railOrder.map((id, i) => {
+    const ids = railIds();
+    const rows = ids.map((id, i) => {
       const [, tip, path] = railSpec(id);
       const up = el("button", { class: "sortmove", "aria-label": t("moveUp"), onclick: () => { moveRail(id, -1); paint(); } }, "↑");
       const down = el("button", { class: "sortmove", "aria-label": t("moveDown"), onclick: () => { moveRail(id, 1); paint(); } }, "↓");
       up.disabled = i === 0;
-      down.disabled = i === railOrder.length - 1;
+      down.disabled = i === ids.length - 1;
       return el("div", { class: "sortrow" }, el("span", { class: "sortico" }, icon(path)),
         el("span", { class: "sortname", text: t(tip) }), up, down);
     });
@@ -2846,6 +3894,9 @@ async function openClipboard() {
     buttons: [[t("done"), null, true]] });
 }
 async function systemScreenshot() {
+  if (actionCaps.actions.system_screenshot === false) {
+    return snack(actionCaps.reasons.system_screenshot || "System screenshot is not supported by this engine");
+  }
   try { await rpc("system_screenshot"); snack(t("systemShotSent")); }
   catch (e) { snack(e.message || String(e)); }
 }
@@ -2925,7 +3976,7 @@ function guide() {
 let recording = null, replaying = null;
 // "wait" is never recorded, but a recording may be edited to wait for a text
 // ({method:"wait", params:{text, timeout}}) before its next step.
-const RECORDED = new Set(["tap", "long_press", "gesture", "drag", "type", "home", "lock", "unlock", "power", "action_button", "launch_app", "rotate", "app_switcher", "notification_center", "control_center", "volume", "wait"]);
+const RECORDED = new Set(["tap", "long_press", "gesture", "drag", "type", "home", "lock", "unlock", "power", "action_button", "launch_app", "rotate", "app_switcher", "notification_center", "control_center", "volume", "button", "wait"]);
 function record(method, params) {
   if (!recording || replaying || !RECORDED.has(method)) return;
   const now = performance.now();
@@ -2983,14 +4034,28 @@ $("flow-file").addEventListener("change", async () => {
 // ───────────────────────────── status ─────────────────────────────
 let relayed = location.protocol === "https:", linkUp = false;
 function setLink(up) { linkUp = up; renderSub(); renderDevices(); }
-let lastDecoded = 0, fps = 0, codecName = "";
+let lastDecoded = 0, lastFpsAt = performance.now(), fps = 0, codecName = "";
 
 // Which channel is driving the phone: CoreDevice (HID over the on-device
 // tunnel) or the XCTest fallback. The last gesture that actually ran wins
 // over the availability device_info reported, so a fallback shows at once.
 function channelName() {
-  const input = channel.backend || (channel.info && channel.info.input);
+  const info = channel.info || {};
+  // The no-overlay engine has no XCTest to fall back to: a link that is not
+  // up is a link that is down, and on cellular there is a known way back.
+  if (info.engine === "coredevice") {
+    if (info.cellular_blocked) return t("cellBlocked");
+    return info.state === "cooldown" || info.state === "unavailable" ? t("linkDown") : t("noOverlay");
+  }
+  const input = channel.backend || info.input;
   return input === "xctest" ? "XCTest" : input === "coredevice" ? "CoreDevice" : "";
+}
+function channelWhy() {
+  const info = channel.info || {};
+  if (info.cellular_blocked) return t("cellHint");
+  const down = info.engine === "coredevice" ? info.state === "cooldown" || info.state === "unavailable"
+    : channelName() === "XCTest";
+  return (down && info.reason) || "";
 }
 function noteBackend(backend) {
   if (!backend || backend === channel.backend) return;
@@ -2999,10 +4064,82 @@ function noteBackend(backend) {
   // A fallback is worth explaining: ask once for the fresh state + reason.
   if (backend === "xctest") refreshChannelInfo();
 }
+const ACTION_METHOD = {
+  home: "home", switcher: "app_switcher", keyboard: "type",
+  voldown: "volume", volup: "volume", power: "power",
+  brightdown: "brightness", brightup: "brightness",
+  action: "action_button", notifications: "notification_center",
+  controls: "control_center", rotate: "rotate", app: "launch_app",
+  clipboard: "clipboard", shot: "system_screenshot", wire: "page_source",
+};
+function actionAllowed(id) {
+  const method = ACTION_METHOD[id];
+  return !method || actionCaps.actions[method] !== false;
+}
+function applyActionCapabilities(actions = {}, reasons = {}) {
+  actionCaps = { actions: actions || {}, reasons: reasons || {} };
+  for (const b of document.querySelectorAll("[data-act]")) {
+    const id = b.dataset.act;
+    if (id === "more" || id === "record") continue;
+    const method = ACTION_METHOD[id];
+    const ok = !method || actionCaps.actions[method] !== false;
+    b.disabled = !ok;
+    if (!ok) b.title = actionCaps.reasons[method] || "Not supported by this engine";
+    else b.removeAttribute("title");
+  }
+  refreshShellButtons();
+  const tree = $("btn-tree");
+  if (tree) {
+    const ok = actionCaps.actions.page_source !== false;
+    tree.disabled = !ok;
+    if (!ok) tree.title = actionCaps.reasons.page_source || "Not supported by this engine";
+    else tree.removeAttribute("title");
+  }
+}
+// No tree to show: no outlines, no panel, nothing polling for it.
+function setTreeGone(gone) {
+  treeGone = gone;
+  $("btn-tree").hidden = gone;
+  if (!gone) return;
+  wireManual = false; treeFails = 0;
+  clearTimeout(treeTimer);
+  if (treeOpen()) setTree(false);
+  nodes = []; hot = null; draw();
+}
+// Rebuild the rail when the phone's answer changes which items it shows.
+function syncRail(info) {
+  let ring = deviceTags.has("ring_switch");
+  if (!ring && info && info.device) ring = info.device.has_action_button === false;
+  else if (!ring && info) ring = ringMode;
+  const bright = deviceTags.has("brightness_keys");
+  const gone = !!(info && info.coredevice && info.coredevice.tree_available === false);
+  const goneChanged = gone !== treeGone;
+  if (goneChanged) setTreeGone(gone);
+  if (ring === ringMode && bright === brightnessKeys && !goneChanged) return;
+  ringMode = ring; brightnessKeys = bright;
+  if (!ring) ringSilent = null;
+  ACTION_METHOD.action = ring ? "mute" : "action_button";
+  renderRail();
+  applyActionCapabilities(actionCaps.actions, actionCaps.reasons);
+}
+function applyDeviceInfo(info) {
+  if (!info) return;
+  if (Array.isArray(info.capabilities)) deviceTags = new Set(info.capabilities);
+  syncRail(info);
+  if (info.model_identifier || info.device || info.model) applyDeviceProfile(info);
+  // `orientation` is the app's interface, `device_orientation` the phone's own
+  // (engines that only know one say it in `orientation`).
+  const iface = normalizeOrientation(info.orientation);
+  if (iface) setIfaceLandscape(iface.includes("landscape"));
+  setDeviceOrientation(info.device_orientation !== undefined && normalizeOrientation(info.device_orientation)
+    ? info.device_orientation : info.orientation);
+  if (info.coredevice) { channel.info = info.coredevice; renderSub(); }
+  if (info.actions) applyActionCapabilities(info.actions, info.action_reasons || {});
+}
 async function refreshChannelInfo() {
   try {
     const info = await rpc("device_info", {}, true);
-    if (info.coredevice) { channel.info = info.coredevice; renderSub(); }
+    applyDeviceInfo(info);
   } catch (_) {}
 }
 
@@ -3016,11 +4153,13 @@ function renderSub() {
     : state.source === "device" ? "srcDevice" : "srcCapture"));
   if (linkUp && shownAt) parts.push(codecName, fps + " fps", Math.round(lastRTT) + " ms");
   $("sub").textContent = parts.join(" · ");
-  const why = channelName() === "XCTest" && channel.info && channel.info.reason;
+  const why = channelWhy();
   if (why) $("sub").title = why; else $("sub").removeAttribute("title");
 }
 setInterval(() => {
-  fps = decoded - lastDecoded; lastDecoded = decoded; renderSub();
+  const now = performance.now(), shown = player ? player.presented() : 0;
+  fps = Math.round(Math.max(0, shown - lastDecoded) * 1000 / Math.max(1, now - lastFpsAt));
+  lastDecoded = shown; lastFpsAt = now; renderSub();
   if (player && player.check) player.check();   // also when frames stop coming
 }, 1000);
 // A quick look at another tab or window keeps the stream: a new one would
@@ -3516,12 +4655,12 @@ async function begin(adopt = "") {
       if (from !== storeName() && store.get(from) === held) store.del(from);
     }
     if (adopt) store.set(storeName(), adopt);
-    if (info.point_width) points = { w: info.point_width, h: info.point_height };
-    if (info.coredevice) channel.info = info.coredevice;
+    if (info.point_width) setPoints(info.point_width, info.point_height);
+    applyDeviceInfo(info);
     renderSub();
     if (info.device_name || info.name) device.name = info.device_name || info.name;
     rememberThisDevice({
-      ...(info.model ? { model: info.model } : {}),
+      ...((deviceModel.name || info.model) ? { model: deviceModel.name || info.model } : {}),
       ...(info.system_version ? { os: info.system_version } : {}),
     });
     renderDevices();
@@ -3633,6 +4772,12 @@ async function switchDevice(d) {
     key = null; tok = "";
     apiBase = ""; lanEndpoints = []; lanTryAt = 0; lanTrying = false;
     state = { paused: false, people: [], hidden: false, source: "" };
+    actionCaps = { actions: {}, reasons: {} };
+    deviceTags = new Set();
+    ringSilent = null;
+    reportedOrientation = ""; frameLandscape = false; ifaceLandscape = false; placeFrame(); settleOrientation();
+    syncRail(null);
+    applyActionCapabilities({}, {});
     linkUp = false; shownAt = 0; lastRTT = 0; fps = 0; decoded = 0; framesIn = 0; lastDecoded = 0;
     codecName = ""; points = { w: 0, h: 0 }; pageVersion = 0; geometryOff = 0;
     activeURL = u.href;

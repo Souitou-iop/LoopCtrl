@@ -1,0 +1,180 @@
+diff --git a/ffi/src/core_device/hid.rs b/ffi/src/core_device/hid.rs
+index 36a21d3..7f68c69 100644
+--- a/ffi/src/core_device/hid.rs
++++ b/ffi/src/core_device/hid.rs
+@@ -17,6 +17,7 @@
+ 
+ use idevice::core_device::hid::{
+     ButtonState, DigitizerEdge, DigitizerEventType, DigitizerTarget, IndigoHidClient,
++    KeyboardUsage, MainKeyboardService, UniversalHidServiceClient,
+ };
+ use idevice::{IdeviceError, ReadWrite};
+ 
+@@ -44,6 +45,14 @@ use idevice::RsdService as _;
+ ))]
+ pub struct IndigoHidHandle(pub IndigoHidClient<Box<dyn ReadWrite>>);
+ 
++/// Opaque handle to a UniversalHidServiceClient.
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++pub struct UniversalHidHandle(pub UniversalHidServiceClient<Box<dyn ReadWrite>>);
++
+ /// Creates an Indigo HID client over an RSD connection
+ ///
+ /// # Arguments
+@@ -87,6 +96,129 @@ pub unsafe extern "C" fn hid_indigo_connect_rsd(
+     }
+ }
+ 
++/// Creates a Universal HID client over an RSD connection.
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn hid_universal_connect_rsd(
++    adapter: *mut AdapterHandle,
++    handshake: *mut RsdHandshakeHandle,
++    handle: *mut *mut UniversalHidHandle,
++) -> *mut IdeviceFfiError {
++    if adapter.is_null() || handshake.is_null() || handle.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++
++    let res: Result<UniversalHidServiceClient<Box<dyn ReadWrite>>, IdeviceError> =
++        run_sync_local(async {
++            let adapter_ref = unsafe { &mut (*adapter).0 };
++            let handshake_ref = unsafe { &mut (*handshake).0 };
++            UniversalHidServiceClient::connect_rsd(adapter_ref, handshake_ref).await
++        });
++
++    match res {
++        Ok(client) => {
++            unsafe { *handle = Box::into_raw(Box::new(UniversalHidHandle(client))) };
++            std::ptr::null_mut()
++        }
++        Err(e) => ffi_err!(e),
++    }
++}
++
++/// Sends a complete key chord through a temporary Universal HID mainKeyboard
++/// surface. `usages` is a pointer to `count` HID keyboard usages (page 0x07),
++/// e.g. Command-V is `[0xE3, 0x19]`. The service is created, the full pressed
++/// set is sent, held for `hold_ms`, released and removed.
++///
++/// # Safety
++/// `handle` must be valid; `usages` must point to `count` u64 values.
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn hid_universal_send_chord(
++    handle: *mut UniversalHidHandle,
++    usages: *const u64,
++    count: usize,
++    hold_ms: u64,
++) -> *mut IdeviceFfiError {
++    if handle.is_null() || usages.is_null() || count == 0 || count > 8 {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let raw = unsafe { std::slice::from_raw_parts(usages, count) };
++    let mut pressed = Vec::with_capacity(count);
++    for usage in raw {
++        let usage = match u16::try_from(*usage)
++            .ok()
++            .and_then(|value| KeyboardUsage::new(value).ok())
++        {
++            Some(usage) => usage,
++            None => return ffi_err!(IdeviceError::FfiInvalidArg),
++        };
++        pressed.push(usage);
++    }
++
++    let res = run_sync_local(async {
++        let client = unsafe { &mut (*handle).0 };
++        let mut keyboard: MainKeyboardService = client
++            .create_main_keyboard()
++            .await
++            .map_err(universal_hid_error)?;
++        // The virtual keyboard is attached asynchronously; reports sent in
++        // the same turn as creation can be dropped.
++        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
++        client
++            .set_main_keyboard_usages(&mut keyboard, pressed)
++            .await
++            .map_err(universal_hid_error)?;
++        tokio::time::sleep(std::time::Duration::from_millis(
++            hold_ms.clamp(20, 1000),
++        ))
++        .await;
++        client
++            .reset_main_keyboard(&mut keyboard)
++            .await
++            .map_err(universal_hid_error)?;
++        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
++        client
++            .remove_main_keyboard(&mut keyboard)
++            .await
++            .map_err(universal_hid_error)
++    });
++
++    match res {
++        Ok(()) => std::ptr::null_mut(),
++        Err(e) => ffi_err!(e),
++    }
++}
++
++/// Frees a Universal HID handle.
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn hid_universal_free(handle: *mut UniversalHidHandle) {
++    if !handle.is_null() {
++        drop(unsafe { Box::from_raw(handle) });
++    }
++}
++
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++fn universal_hid_error(error: impl std::fmt::Display) -> IdeviceError {
++    IdeviceError::UnexpectedResponse(format!("universal HID: {error}"))
++}
++
+ /// Sends a digitizer event: a touch, drag or edge-swipe on the main screen
+ ///
+ /// Coordinates are 0.0-1.0 normalized (0.5, 0.5 is the screen center).
+diff --git a/idevice/src/services/dvt/ax.rs b/idevice/src/services/dvt/ax.rs
+index 6be007e..e59960d 100644
+--- a/idevice/src/services/dvt/ax.rs
++++ b/idevice/src/services/dvt/ax.rs
+@@ -741,10 +741,14 @@ fn resolve_dict(objects: &[Value], d: Dictionary) -> Result<AxValue, IdeviceErro
+                 .get("pid")
+                 .and_then(|v| v.as_signed_integer())
+                 .unwrap_or(0) as i32,
+-            object_id: d
+-                .get("objectID")
+-                .and_then(|v| v.as_unsigned_integer())
+-                .unwrap_or(0),
++            object_id: match d.get("objectID") {
++                Some(v) => match resolve(objects, v.clone())? {
++                    AxValue::Int(n) if n >= 0 => n as u64,
++                    AxValue::UInt(n) => n,
++                    _ => 0,
++                },
++                None => 0,
++            },
+             is_app: d
+                 .get("isApplicationElement")
+                 .and_then(|v| v.as_boolean())

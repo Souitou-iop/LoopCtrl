@@ -18,7 +18,7 @@ final class RelayRemoteServiceClient: RemoteServiceClient {
     // MARK: - Enrolment
 
     func preview(_ invite: RemoteInvite) async throws -> RemoteServerInfo {
-        let api = RelayHTTP(base: invite.serverURL, pin: invite.spkiPin)
+        let api = RelayHTTP(base: invite.serverURL, pin: invite.spkiPin, accessHeaders: invite.accessHeaders)
         let (status, body) = try await api.post("/v1/enroll/preview", ["code": invite.code])
         guard status == 200 else { throw Self.enrollError(status, body) }
         return RemoteServerInfo(
@@ -31,7 +31,7 @@ final class RelayRemoteServiceClient: RemoteServiceClient {
 
     func redeem(_ invite: RemoteInvite, deviceKey: Curve25519.Signing.PrivateKey,
                 deviceName: String) async throws -> RemoteEnrollment {
-        let api = RelayHTTP(base: invite.serverURL, pin: invite.spkiPin)
+        let api = RelayHTTP(base: invite.serverURL, pin: invite.spkiPin, accessHeaders: invite.accessHeaders)
         let message = "loopctrl-enroll-v1\n\(invite.code)\n\(invite.serverDisplay)"
         let proof = try deviceKey.signature(for: Data(message.utf8))
         let (status, body) = try await api.post("/v1/enroll/redeem", [
@@ -78,7 +78,8 @@ final class RelayRemoteServiceClient: RemoteServiceClient {
         let ts = Int(Date().timeIntervalSince1970)
         let message = "loopctrl-unbind-v1\n\(connection.deviceID)\n\(ts)\n\(connection.serverDisplay)"
         let sig = try deviceKey.signature(for: Data(message.utf8))
-        let api = RelayHTTP(base: connection.serverURL, pin: connection.spkiPin)
+        let api = RelayHTTP(base: connection.serverURL, pin: connection.spkiPin,
+                            accessHeaders: RemoteAccessToken.headers(connectionID: connection.id))
         let (status, _) = try await api.send("DELETE", "/v1/devices/\(connection.deviceID)", nil,
                                              headers: ["Authorization": "LoopCtrl-Device sig=\(RelayHTTP.base64url(sig)), ts=\(ts)"])
         // Already gone on the server is as good as removed.
@@ -86,7 +87,8 @@ final class RelayRemoteServiceClient: RemoteServiceClient {
     }
 
     func currentSPKI(_ connection: RemoteConnection) async throws -> Data {
-        let api = RelayHTTP(base: connection.serverURL, pin: nil)
+        let api = RelayHTTP(base: connection.serverURL, pin: nil,
+                            accessHeaders: RemoteAccessToken.headers(connectionID: connection.id))
         _ = try await api.send("GET", "/healthz", nil)
         guard let spki = api.seenSPKI else { throw RemoteServiceError.tlsFailure }
         return spki
@@ -121,6 +123,8 @@ final class RelayHTTP: NSObject, URLSessionDelegate {
 
     let base: URL
     let pin: Data?
+    /// Cloudflare Access service-token headers, on every request.
+    let accessHeaders: [String: String]
     private(set) var seenSPKI: Data?
     private var refusal: RemoteServiceError?
     private lazy var session = URLSession(configuration: {
@@ -130,9 +134,10 @@ final class RelayHTTP: NSObject, URLSessionDelegate {
         return c
     }(), delegate: self, delegateQueue: nil)
 
-    init(base: URL, pin: Data?) {
+    init(base: URL, pin: Data?, accessHeaders: [String: String] = [:]) {
         self.base = base
         self.pin = pin
+        self.accessHeaders = accessHeaders
     }
 
     deinit { session.invalidateAndCancel() }
@@ -151,6 +156,7 @@ final class RelayHTTP: NSObject, URLSessionDelegate {
         request.httpMethod = method
         request.httpBody = body
         if body != nil { request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
+        for (k, v) in accessHeaders { request.setValue(v, forHTTPHeaderField: k) }
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
         do {
             let (data, response) = try await session.data(for: request)
@@ -176,6 +182,7 @@ final class RelayHTTP: NSObject, URLSessionDelegate {
         components.scheme = components.scheme == "http" ? "ws" : "wss"
         guard let url = components.url else { return nil }
         var request = URLRequest(url: url, timeoutInterval: 30)
+        for (k, v) in accessHeaders { request.setValue(v, forHTTPHeaderField: k) }
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
         let task = session.webSocketTask(with: request)
         task.maximumMessageSize = 1 << 20

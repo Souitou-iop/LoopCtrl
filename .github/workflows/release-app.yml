@@ -1,7 +1,6 @@
 # Tag vX.Y[.Z][-suffix] (v0.2-beta) to build the unsigned LoopCtrl.ipa
 # (app.yml) and attach it to a GitHub release. A release ships that one
-# package only; the older two-app build (make ipa-twoapp) stays a
-# build-from-source option. The Actions tab can also run it for any tag.
+# package. The Actions tab can also run it for any tag.
 name: Release app
 
 on:

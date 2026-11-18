@@ -52,6 +52,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 STORE = os.path.expanduser("~/.loopctrl/token.json")
@@ -241,6 +242,32 @@ _REFUSED = {errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EPERM, errno.EACCES}
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _ZonedHandler)
 
 
+def _https_origin(url: str) -> tuple[str, int] | None:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme == "https" and parsed.hostname and parsed.username is None:
+            port = parsed.port
+            return parsed.hostname, 443 if port is None else port
+    except ValueError:
+        return None
+    return None
+
+
+def _add_cloudflare_access(request: urllib.request.Request) -> None:
+    """Attach the token only to the configured relay's HTTPS origin."""
+    client_id = os.environ.get("CF_ACCESS_CLIENT_ID", "")
+    client_secret = os.environ.get("CF_ACCESS_CLIENT_SECRET", "")
+    if not all(value and value.isascii() and value.isprintable() and value == value.strip()
+               for value in (client_id, client_secret)):
+        return
+    relay_origin = _https_origin(os.environ.get("LOOPCTRL_RELAY_URL", ""))
+    if relay_origin is None or _https_origin(request.full_url) != relay_origin:
+        return
+    # urllib copies ordinary request headers to redirects.
+    request.add_unredirected_header("CF-Access-Client-Id", client_id)
+    request.add_unredirected_header("CF-Access-Client-Secret", client_secret)
+
+
 # The device id the last response carried (X-LOOPCTRL-Device), or None.
 _answered_by: list = [None]
 
@@ -257,6 +284,7 @@ def _post(url: str, obj: dict, timeout: float) -> tuple[int, dict]:
     body = json.dumps(obj).encode()
     req = urllib.request.Request(url, data=body,
                                  headers={"Content-Type": "application/json"})
+    _add_cloudflare_access(req)
     _answered_by[0] = None
     try:
         with _opener.open(req, timeout=timeout) as resp:
@@ -273,8 +301,10 @@ def _post(url: str, obj: dict, timeout: float) -> tuple[int, dict]:
 
 def whoami(host: str, timeout: float = 5.0) -> dict | None:
     """GET /whoami: {device_id, name, …}; None when the server predates it."""
+    req = urllib.request.Request(_url(host, "/whoami"))
+    _add_cloudflare_access(req)
     try:
-        with _opener.open(_url(host, "/whoami"), timeout=timeout) as resp:
+        with _opener.open(req, timeout=timeout) as resp:
             info = json.loads(resp.read() or b"{}")
             return info if info.get("device_id") else None
     except (urllib.error.HTTPError, json.JSONDecodeError):
@@ -899,11 +929,114 @@ def device_call(host: str, method: str, params: dict | None = None, *,
     raise SystemExit("rpc failed: the device at this address changed twice")
 
 
+# ------------------------------------------------------------------------ MCP
+
+MCP_PROTOCOL = "2025-03-26"
+MCP_INSTRUCTIONS = (
+    "Controls a real iPhone through LoopCtrl. Read one screen with loopctrl_call "
+    "page_source{visible_only:true,max_children:50}, then send every step you can already see in ONE "
+    "loopctrl_run (steps run on the phone in a single round trip). Never repeat an action after a "
+    "timeout: check logs{text:<method>} first. Side effects (send, post, delete, pay) need the user's "
+    "OK. device_info.actions says which methods this phone supports. Full manual: GET /skill on the device."
+)
+_MCP_TOOLS = [
+    {"name": "loopctrl_call",
+     "description": "One LoopCtrl JSON-RPC method on the phone: page_source, find_and_tap, tap, type, "
+                    "swipe, launch_app, open_url, screen_text, wait, device_info, logs, … Returns the "
+                    "reply whole (errors, hints and warnings included). Use device_info first on a new "
+                    "phone; its actions{} map says what is supported.",
+     "inputSchema": {"type": "object", "required": ["method"], "properties": {
+         "method": {"type": "string"},
+         "params": {"type": "object", "description": "Method parameters, e.g. {\"element_id\":\"Settings\"}"}}}},
+    {"name": "loopctrl_run",
+     "description": "Several steps in ONE round trip, stopped at the first error. Prefer it over "
+                    "repeated loopctrl_call whenever the targets are already on screen. Each step: "
+                    "{method, params?, expect?:{present|absent:text, foreground:bundle_id}}. Ends with a "
+                    "page_source read unless observe is 'none'.",
+     "inputSchema": {"type": "object", "required": ["steps"], "properties": {
+         "steps": {"type": "array", "minItems": 1, "maxItems": 20, "items": {"type": "object"}},
+         "observe": {"type": "string", "enum": ["visible", "compact", "none"]}}}},
+    {"name": "loopctrl_screenshot",
+     "description": "A JPEG of the screen. Costs a turn to view: use only when page_source and "
+                    "screen_text cannot answer. Point = pixel / scale.",
+     "inputSchema": {"type": "object", "properties": {
+         "scale": {"type": "number"}, "quality": {"type": "number"}}}},
+]
+
+
+def serve_mcp(host: str, nearby: str | None, client_name: str) -> int:
+    """MCP over stdio (newline-delimited JSON-RPC), wrapping this client. The first
+    call pairs if the phone has no key for this machine yet: approve it on the phone."""
+
+    def rpc(method: str, params: dict | None, timeout: float = 60.0) -> dict:
+        if nearby:
+            return nearby_call(nearby, method, params, client_name)
+        return device_call(host, method, params, timeout=timeout, pair_as=client_name)
+
+    def text(obj: object, error: bool = False) -> dict:
+        body = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
+        return {"content": [{"type": "text", "text": body}], "isError": error}
+
+    def run_tool(name: str, a: dict) -> dict:
+        try:
+            if name == "loopctrl_call":
+                out = rpc(str(a["method"]), a.get("params") or {})
+                return text(out, "error" in out)
+            if name == "loopctrl_run":
+                out = rpc("run_steps", {"steps": a["steps"], "observe": a.get("observe", "visible")}, 320)
+                return text(out, "error" in out)
+            if name == "loopctrl_screenshot":
+                params = {"format": "jpeg", "scale": a.get("scale", 1.0), "quality": a.get("quality", 0.5)}
+                result = rpc("screenshot", params).get("result", {})
+                if "data" not in result:
+                    return text(result, True)
+                meta = {k: result.get(k) for k in ("pixel_width", "pixel_height", "point_width", "point_height", "scale")}
+                return {"content": [{"type": "image", "data": result["data"], "mimeType": "image/jpeg"},
+                                    {"type": "text", "text": json.dumps(meta)}], "isError": False}
+            return text(f"unknown tool {name}", True)
+        except KeyError as e:
+            return text(f"missing argument {e}", True)
+        except SystemExit as e:        # the client reports failures by exiting
+            return text(str(e.code) if e.code else "failed", True)
+        except Exception as e:         # noqa: BLE001 — a tool error, not a dead server
+            return text(f"{type(e).__name__}: {e}", True)
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        mid, method = msg.get("id"), msg.get("method")
+        if mid is None:                 # notification
+            continue
+        if method == "initialize":
+            result: dict = {"protocolVersion": MCP_PROTOCOL, "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "loopctrl", "version": "1"},
+                            "instructions": MCP_INSTRUCTIONS}
+        elif method == "tools/list":
+            result = {"tools": _MCP_TOOLS}
+        elif method == "tools/call":
+            p = msg.get("params") or {}
+            result = run_tool(p.get("name", ""), p.get("arguments") or {})
+        elif method == "ping":
+            result = {}
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "id": mid,
+                              "error": {"code": -32601, "message": "Method not found"}}), flush=True)
+            continue
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}, ensure_ascii=False), flush=True)
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--host", default="127.0.0.1:8300",
-                    help="host:port, or a base URL such as a relay's public address")
+    ap.add_argument("--host", default=os.environ.get("LOOPCTRL_HOST", "127.0.0.1:8300"),
+                    help="host:port, or a base URL such as a relay's public address "
+                         "(default: $LOOPCTRL_HOST, else 127.0.0.1:8300)")
     ap.add_argument("--nearby", metavar="NAME_OR_ID",
                     help="reach a discovered device by name or id instead of --host "
                          "(over the LAN, else peer-to-peer Wi-Fi on macOS)")
@@ -938,6 +1071,10 @@ def main() -> int:
     r.add_argument("--no-observe", action="store_true",
                    help="do not append a page_source{visible_only} read after the last step")
 
+    sub.add_parser("mcp", help="serve LoopCtrl as an MCP server on stdio (tools: loopctrl_call, "
+                   "loopctrl_run, loopctrl_screenshot). Register: claude mcp add loopctrl -- "
+                   "python3 loopctrl_rpc.py --host <host> mcp")
+
     args = ap.parse_args()
     client_name = os.uname().nodename
 
@@ -946,6 +1083,8 @@ def main() -> int:
             return nearby_call(args.nearby, method, params, client_name)
         return call(args.host, method, params, timeout=getattr(args, "_rpc_timeout", None) or 60.0)
 
+    if args.cmd == "mcp":
+        return serve_mcp(args.host, args.nearby, client_name)
     if args.cmd == "scan":
         devices = nearby_scan(wait=args.wait)
         if not devices:
@@ -1025,12 +1164,19 @@ def main() -> int:
         # Prefer the device-side batch: one round trip instead of one per step
         # (the win is biggest over a relay or cellular). No capability → the
         # per-step fallback below, unchanged.
-        info = rpc("device_info", {})
-        caps = (info.get("result") or {}).get("capabilities") or []
-        if "run_steps" in caps:
-            args._rpc_timeout = 320
-            out = rpc("run_steps", {"steps": steps,
-                                    "observe": "none" if args.no_observe else "visible"})
+        # Ask for the batch straight away: the old device_info probe cost a whole
+        # round trip before every `run`. A device without `run_steps` answers
+        # "Method not found" (-32601) and nothing has run, so only then fall back.
+        args._rpc_timeout = 320
+        out = rpc("run_steps", {"steps": steps,
+                                "observe": "none" if args.no_observe else "visible"})
+        args._rpc_timeout = None
+        batch_unsupported = (out.get("error") or {}).get("code") == -32601
+        caps: list = []
+        if batch_unsupported:
+            info = rpc("device_info", {})
+            caps = (info.get("result") or {}).get("capabilities") or []
+        if not batch_unsupported:
             res = out.get("result")
             if res is None:
                 print(json.dumps({"error": out.get("error")}, ensure_ascii=False))

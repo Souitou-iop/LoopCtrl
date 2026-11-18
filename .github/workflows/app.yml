@@ -29,14 +29,18 @@ permissions:
 jobs:
   build:
     name: Test and build the IPA
-    # macOS 26 ships Xcode 26.x, the first that compiles the Icon Composer
-    # document (LoopCtrlApp/AppIcon.icon) into Assets.car.
-    runs-on: macos-26
+    # The xcode-27 preview image is macOS 27 and carries Xcode 27.1 and
+    # 27.2; pin 27.2 below. Xcode 27 is the first SDK with the iOS 27
+    # CoreDevice services this branch exercises.
+    runs-on: xcode-27
     timeout-minutes: 60
     outputs:
       xcode: ${{ steps.toolchain.outputs.xcode }}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Use Xcode 27.2
+        run: sudo xcode-select -s /Applications/Xcode_27.2.app
 
       - name: Show toolchain
         id: toolchain
@@ -90,10 +94,10 @@ jobs:
           set -euo pipefail
           work="$(mktemp -d)"
           unzip -q release/LoopCtrl.ipa -d "$work"
-          app="$work/Payload/LoopCtrlAllInOne.app"
+          app="$work/Payload/LoopCtrl.app"
           echo "bundle id : $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")"
           echo "version   : $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist") ($(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist"))"
-          test -d "$app/PlugIns/LoopCtrlUITests.xctest" || { echo "runner missing"; exit 1; }
+          test -d "$app/PlugIns/LoopCtrlUITests.xctest" || { echo "embedded test bundle missing"; exit 1; }
           test -f "$app/PlugIns/LoopCtrlUITests.xctest/loopctrl" || { echo "cli missing"; exit 1; }
           if find "$work" -name embedded.mobileprovision | grep -q .; then
             echo "a provisioning profile survived"; exit 1

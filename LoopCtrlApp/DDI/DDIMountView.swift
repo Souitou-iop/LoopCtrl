@@ -520,13 +520,13 @@ struct DDIMountView: View {
     }
 
     /// LocalDevVPN exposes localdevvpn://enable?scheme=…, so this can send the
-    /// user straight into connecting and get them back; Shadowrocket has
-    /// shadowrocket://connect but stays in front afterwards.
+    /// user straight into connecting and get them back; the proxies have a
+    /// start URL but stay in front afterwards.
     @ViewBuilder private var tunnelContent: some View {
         Picker(L10n.t(.tunnelAppLabel), selection: $tunnelApp) {
             ForEach(TunnelApp.allCases) { Text($0.displayName).tag($0) }
         }
-        .pickerStyle(.segmented)
+        .pickerStyle(.menu)
         .onChange(of: tunnelApp) { app in
             TunnelApp.selected = app
             refreshVPNState()
@@ -564,8 +564,8 @@ struct DDIMountView: View {
             .primaryAction(.accentColor)
         }
 
-        if tunnelApp == .shadowrocket {
-            hint(L10n.t(.shadowrocketRouteHint), systemImage: "signpost.right")
+        if let key = tunnelApp.routeHint {
+            hint(L10n.t(key), systemImage: "signpost.right")
         }
         if tunnelUp {
             hint(L10n.t(.tunnelDetectedFooter), systemImage: "checkmark.shield")

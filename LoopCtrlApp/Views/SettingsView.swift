@@ -5,9 +5,8 @@ import UIKit
 /// run (pairing, the Developer Disk Image, the server) and the one action that
 /// moves it forward. Everything else is in `OptionsView`, behind the gear.
 ///
-/// Automation runs in the XCUITest runner — a separate app, or in-process in
-/// the all-in-one build — so the server state shown here is what an HTTP probe
-/// of it says, and Start/Stop go through its `loopctrl://` scheme.
+/// Automation runs in the embedded XCUITest runner, in-process, so the server
+/// state shown here is what an HTTP probe of it says.
 struct SettingsView: View {
     @EnvironmentObject var appState: AppState
 
@@ -21,29 +20,15 @@ struct SettingsView: View {
     @State private var showAddRemote = false
     @StateObject private var autoMounter = DDIMounter()
     @State private var autoProbing = false
-    /// Settings › System broadcast; re-read when Settings closes.
-    @State private var broadcastOn = SystemBroadcast.enabled
+    /// The CoreDevice link as the runner reports it, for the engine row.
+    @StateObject private var link = CoreDeviceLink()
+    @State private var showEngine = false
+    @State private var showCellularLink = false
     /// DEBUG `-remoteShow list|connection`: a 远程服务 page pushed at launch.
     @State private var debugRemotePage: String?
     @EnvironmentObject private var remote: RemoteServiceStore
     @StateObject private var runner = RunnerStatus()
     @EnvironmentObject private var runnerAdmin: RunnerAdmin
-
-    /// The runner registers this scheme; opening it starts the automation server.
-    ///
-    /// `callback` asks the runner to bounce back to us once it has decided
-    /// whether the server came up, appending `status` and `address`. Without it
-    /// the user is left in the runner — a blank XCTest app with nothing to show
-    /// — wondering whether anything happened. `port` is the Settings choice: the
-    /// two-IPA runner has its own container and can't read it.
-    private var runnerURL: URL {
-        URL(string: "loopctrl://start?port=\(ServerPort.stored)&callback=loopctrl-app://started")!
-    }
-
-    /// Stopping goes through the URL scheme too. The only other route is
-    /// `config{stop_server:true}` over /rpc, which needs an encrypted envelope —
-    /// and this app deliberately holds no pairing key.
-    private static let runnerStopURL = URL(string: "loopctrl://stop?callback=loopctrl-app://stopped")!
 
     var body: some View {
         GeometryReader { proxy in
@@ -71,7 +56,7 @@ struct SettingsView: View {
                             connectionCard
                         }
                         RemoteServiceCard { showAddRemote = true }
-                        if runner.isRunning && runnerAdmin.isPaired {
+                        if runner.isRunning {
                             AuthorizationEntryRow()
                         }
                         primaryButton
@@ -89,6 +74,7 @@ struct SettingsView: View {
         .animation(.default, value: ddi.isMounted)
         .animation(.default, value: runnerAdmin.visibility)
         .animation(.default, value: runnerAdmin.pendingRequests)
+        .animation(.default, value: link.snapshot)
         .pairingRequestPolling(admin: runnerAdmin, active: runner.isRunning)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
@@ -104,11 +90,14 @@ struct SettingsView: View {
         .onAppear {
             refresh()
             runner.startPolling()
+            link.startPolling()
             #if DEBUG
-            // Screenshots without tapping: -remoteShow add|list|connection|settings
+            // Screenshots without tapping: -remoteShow add|list|connection|settings|engine|cellular
             switch UserDefaults.standard.string(forKey: "remoteShow") {
             case "add": showAddRemote = true
             case "settings": showOptions = true
+            case "engine": showEngine = true
+            case "cellular": showCellularLink = true
             case let page?: debugRemotePage = page
             case nil: break
             }
@@ -122,10 +111,18 @@ struct SettingsView: View {
                 RemoteServiceView()
             }
         }
-        .onDisappear { runner.stopPolling() }
+        .navigationDestination(isPresented: $showEngine) { ControlEngineView(link: link) }
+        // Back from the engine screen: the row shows what was chosen there.
+        .onChange(of: showEngine) { shown in if !shown { refresh() } }
+        .navigationDestination(isPresented: $showCellularLink) { CellularLinkView(link: link) }
+        .onDisappear { runner.stopPolling(); link.stopPolling() }
         .onReceive(NotificationCenter.default.publisher(
             for: UIApplication.didBecomeActiveNotification)) { _ in refresh() }
         .onReceive(NotificationCenter.default.publisher(for: PairingFileStore.didImport)) { _ in refresh() }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("LoopCtrlServiceStartFailed"))) { _ in
+            launchFailed = true
+            Task { await runner.check() }
+        }
         .onOpenURL { url in
             // The runner bounced back: loopctrl-app://started?status=…&address=…
             guard url.scheme == "loopctrl-app", !RemoteInvite.isInviteLink(url) else { return }
@@ -142,7 +139,7 @@ struct SettingsView: View {
             DDIMountView()
         }
         .sheet(isPresented: $showOptions, onDismiss: refresh) {
-            OptionsView(runner: runner)
+            OptionsView(runner: runner, link: link)
                 .environmentObject(appState)
                 .environmentObject(runnerAdmin)
                 .environmentObject(remote)
@@ -179,10 +176,41 @@ struct SettingsView: View {
     }
 
     private func refresh() {
-        broadcastOn = SystemBroadcast.enabled
         ddi = DeveloperDiskImage.status()
         hasPairingFile = PairingFileStore.exists
         tryAutoRemountIfReady()
+    }
+
+    /// The engine row: which engine drives the phone and, while the service
+    /// runs, whether its CoreDevice link is actually up. Orange is always
+    /// something to act on, and the row leads to where.
+    private var engineStatus: (value: String, tone: StatusRow.Tone) {
+        let applied = ControlEngine.applied
+        if let applied {
+            let stored = ControlEngine.stored
+            let wanted: ControlEngine? = stored == .auto ? nil
+                : stored == .coreDevice && !ControlEngine.supportsNoOverlay ? .xctest : stored
+            if let wanted, wanted != applied {
+                return (L10n.ui(.engineRestartNeeded), .warning)
+            }
+        }
+        guard runner.isRunning, let applied, let snapshot = link.snapshot else {
+            switch ControlEngine.stored {
+            case .auto: return (L10n.ui(.engineAuto), .idle)
+            case .coreDevice: return (L10n.ui(.engineNoOverlay), .idle)
+            case .xctest: return (L10n.ui(.engineCompatibility), .idle)
+            }
+        }
+        guard applied == .coreDevice else {
+            // Automatic wanted No Overlay and could not have it: say so.
+            let fellBack = ControlEngine.stored == .auto && ControlEngine.supportsNoOverlay
+            return (fellBack ? L10n.ui(.engineFellBack) : L10n.ui(.engineCompatibility),
+                    fellBack ? .warning : .idle)
+        }
+        if snapshot.connected || snapshot.state == "idle", !snapshot.cellularBlocked {
+            return (L10n.ui(.engineNoOverlay), snapshot.connected ? .good : .idle)
+        }
+        return (LinkText.state(snapshot), .warning)
     }
 
     /// If iOS unloaded the DDI cryptex in the background while pairing, cached
@@ -221,6 +249,18 @@ struct SettingsView: View {
                       tone: ddi.isMounted ? .good : (autoMounter.isRunning ? .busy : .warning))
             Divider().padding(.leading, 50)
             serviceRow
+            Divider().padding(.leading, 50)
+            Button {
+                // Blocked on cellular has one way out: go straight to it.
+                if link.snapshot?.cellularBlocked == true { showCellularLink = true } else { showEngine = true }
+            } label: {
+                StatusRow(icon: "cpu",
+                          title: L10n.ui(.controlEngineLabel),
+                          value: engineStatus.value,
+                          tone: engineStatus.tone,
+                          tappable: true)
+            }
+            .buttonStyle(RowPressStyle())
         }
         .padding(.vertical, 4)
         .card()
@@ -256,10 +296,10 @@ struct SettingsView: View {
 
     /// The address to hand clients. The runner's own list comes first: it is the
     /// process holding the port, and that list has already left out tunnels and
-    /// cellular. It is empty until a `config` call has been made, which the
-    /// all-in-one app never needs for its own settings (it reads the choice in
-    /// process, without pairing) — so read the interface as a fallback. Same
-    /// process, same answer; the fallback is only ever narrower.
+    /// cellular. It is empty until a `config` call has been made, which the app
+    /// never needs for its own settings (it reads the choice in process) — so
+    /// read the interface as a fallback. Same process, same answer; the fallback
+    /// is only ever narrower.
     private var lanHost: String? {
         runnerAdmin.lanAddresses.first?.address ?? AppState.wifiAddress()
     }
@@ -283,17 +323,12 @@ struct SettingsView: View {
                         AddressRow(title: L10n.ui(.lanAddress), address: nil)
                     }
                 }
-                #if LOOPCTRL_ALL_IN_ONE
-                if broadcastOn {
-                    Divider().padding(.leading, 16)
-                    BroadcastRow()
-                }
-                #endif
+                BroadcastRow()
                 Divider().padding(.leading, 16)
                 HStack {
                     Text(L10n.ui(.remoteAccess))
                     Spacer()
-                    if runnerAdmin.pairing || runnerAdmin.changingVisibility {
+                    if runnerAdmin.changingVisibility {
                         ProgressView()
                     } else {
                         Toggle("", isOn: Binding(
@@ -318,45 +353,22 @@ struct SettingsView: View {
         // so keep it current while shown. Pairing is only ever started by the
         // switch itself. Over /rpc, `pairingRequestPolling` above re-reads
         // `config`, which carries the visibility too.
-        .task(id: runnerAdmin.isPaired) {
-            #if LOOPCTRL_ALL_IN_ONE
+        .task {
             while !Task.isCancelled {
                 runnerAdmin.refreshInProcessVisibility()
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
             }
-            #endif
         }
     }
 
     private var remoteFooter: String {
-        #if LOOPCTRL_ALL_IN_ONE
         // The runner is in this process: nothing to pair, nothing to approve.
         return remoteOn ? L10n.ui(.remoteAccessOnFooter) : L10n.ui(.remoteAccessOffFooter)
-        #else
-        if let notice = runnerAdmin.notice { return notice }
-        if !runnerAdmin.isPaired || runnerAdmin.pairing { return L10n.ui(.remoteAccessApproveFooter) }
-        return remoteOn ? L10n.ui(.remoteAccessOnFooter) : L10n.ui(.remoteAccessOffFooter)
-        #endif
     }
 
-    /// Changing who can reach the runner is a `config` call, which needs this
-    /// app paired with it: the first time, that asks for the user's approval.
-    /// The all-in-one runner shares this process and is told directly.
+    /// The runner shares this process and is told directly.
     private func setRemoteAccess(_ on: Bool) async {
-        #if LOOPCTRL_ALL_IN_ONE
         await runnerAdmin.setRemoteAccessInProcess(on)
-        return
-        #endif
-        if !runnerAdmin.isPaired {
-            await runnerAdmin.connect()
-            guard runnerAdmin.isPaired else { return }
-        }
-        if on {
-            // Keep nearby discovery if it was already on.
-            if !remoteOn { await runnerAdmin.setVisibility(.lan) }
-        } else {
-            await runnerAdmin.setVisibility(.local)
-        }
     }
 
     // MARK: - Primary action
@@ -403,11 +415,7 @@ struct SettingsView: View {
     @ViewBuilder private var hint: some View {
         if launchFailed {
             Label {
-                #if LOOPCTRL_ALL_IN_ONE
                 Text(L10n.ui(.runnerStartFailed))
-                #else
-                Text(L10n.ui(.runnerOpenFailed))
-                #endif
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill")
             }
@@ -426,34 +434,14 @@ struct SettingsView: View {
     private var hintText: String? {
         if runner.isRunning { return L10n.t(.serverRunningFooter) }
         if !ddi.isMounted { return L10n.t(.mountFirstFooter) }
-        #if LOOPCTRL_ALL_IN_ONE
         return nil
-        #else
-        return L10n.t(.startOpensRunnerFooter)
-        #endif
     }
 
     private func stopRunner() {
-        #if LOOPCTRL_ALL_IN_ONE
         // The server's test lives in this process: it drops its listener and
         // stays parked, so LoopCtrl stays open and Start works again.
         InProcessRunner.stop()
         Task { await recheckAfterStop() }
-        return
-        #endif
-        Task {
-            // Paired: stop over /rpc, without leaving this screen.
-            if await runnerAdmin.stopServer() {
-                await recheckAfterStop()
-                return
-            }
-            // Otherwise opening the runner's scheme brings it to the front,
-            // where it stops its server and ends the test. It bounces back here
-            // afterwards, but the probe is what settles the displayed state.
-            UIApplication.shared.open(Self.runnerStopURL) { _ in
-                Task { await recheckAfterStop() }
-            }
-        }
     }
 
     /// Give the server a moment to actually tear the listener down; probing
@@ -465,19 +453,11 @@ struct SettingsView: View {
 
     private func startRunner() {
         launchFailed = false
-        #if LOOPCTRL_ALL_IN_ONE
         do {
             try InProcessRunner.start()
         } catch {
             loopctrlLog("In-process start failed: \(error.localizedDescription)")
             launchFailed = true
-        }
-        return
-        #endif
-        UIApplication.shared.open(runnerURL) { ok in
-            // The usual cause is the runner simply not being installed — the two
-            // IPAs ship separately, so having this app is no guarantee.
-            launchFailed = !ok
         }
     }
 }
@@ -559,6 +539,14 @@ private struct ControlPageRow: View {
     }
 }
 
+/// Pressed state for a tappable card row: a subtle highlight while held.
+private struct RowPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(Color(.systemGray4).opacity(configuration.isPressed ? 0.5 : 0))
+    }
+}
+
 /// One line of the status card: icon, name, and a coloured dot with the state.
 private struct StatusRow: View {
     enum Tone { case good, warning, idle, busy }
@@ -569,6 +557,9 @@ private struct StatusRow: View {
     let tone: Tone
     /// Shown under the value, selectable (the server address).
     var detail: String? = nil
+    /// The row is a button: its value takes the accent colour instead of a
+    /// trailing chevron, so every row's value ends at the same edge.
+    var tappable = false
 
     var body: some View {
         HStack(spacing: 12) {
@@ -585,7 +576,7 @@ private struct StatusRow: View {
                     } else {
                         Circle().fill(color).frame(width: 8, height: 8)
                     }
-                    Text(value).foregroundColor(.secondary)
+                    Text(value).foregroundColor(tappable ? .accentColor : .secondary)
                 }
                 if let detail {
                     Text(verbatim: detail)
@@ -597,7 +588,9 @@ private struct StatusRow: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(tappable ? .isButton : [])
     }
 
     private var color: Color {

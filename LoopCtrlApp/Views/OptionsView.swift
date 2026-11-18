@@ -10,6 +10,7 @@ struct OptionsView: View {
     @EnvironmentObject private var runnerAdmin: RunnerAdmin
     @EnvironmentObject private var remote: RemoteServiceStore
     @ObservedObject var runner: RunnerStatus
+    @ObservedObject var link: CoreDeviceLink
 
     @State private var ddi = DeveloperDiskImage.status()
     @State private var setupDone = 0
@@ -18,11 +19,10 @@ struct OptionsView: View {
     @State private var logCount = AppLog.allFiles().count
     @State private var portText = String(ServerPort.stored)
     @State private var movingPort = false
-    @State private var broadcastOn = SystemBroadcast.enabled
+    @State private var controlEngine = ControlEngine.stored
 
     @State private var pendingRevoke: RunnerAdmin.Client?
     @State private var confirmRevokeOthers = false
-    @State private var confirmDisconnect = false
 
     /// Clients listed inline before the rest move behind "Show All".
     private static let inlineClientLimit = 4
@@ -42,9 +42,7 @@ struct OptionsView: View {
                 .listRowBackground(Color.clear)
 
                 connectionSection
-                #if LOOPCTRL_ALL_IN_ONE
-                broadcastSection
-                #endif
+                controlEngineSection
                 remoteServiceSection
                 setupSection
                 clientsSection
@@ -70,17 +68,14 @@ struct OptionsView: View {
             }
             .clientConfirmations(admin: runnerAdmin,
                                  pendingRevoke: $pendingRevoke,
-                                 confirmRevokeOthers: $confirmRevokeOthers,
-                                 confirmDisconnect: $confirmDisconnect)
+                                 confirmRevokeOthers: $confirmRevokeOthers)
             // Visibility and clients kept current while shown: remote access
             // and nearby can be switched from the runner's notification at any
             // time, and a new client can pair. Pairing is never started here.
-            .task(id: runnerAdmin.isPaired) {
+            .task {
                 while !Task.isCancelled {
-                    #if LOOPCTRL_ALL_IN_ONE
                     runnerAdmin.refreshInProcessVisibility()
-                    #endif
-                    if runner.isRunning && runnerAdmin.isPaired {
+                    if runner.isRunning {
                         await runnerAdmin.loadClients()
                     }
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -90,6 +85,12 @@ struct OptionsView: View {
     }
 
     private func refresh() {
+        // Back from the engine screen: show what was chosen there.
+        controlEngine = ControlEngine.stored
+        if !ControlEngine.supportsNoOverlay, controlEngine == .coreDevice {
+            controlEngine = .xctest
+            ControlEngine.stored = .xctest
+        }
         ddi = DeveloperDiskImage.status()
         logCount = AppLog.allFiles().count
         let hasPairing = PairingFileStore.exists
@@ -154,22 +155,7 @@ struct OptionsView: View {
         Int(portText).map(ServerPort.allowed.contains) ?? false
     }
 
-    private var busy: Bool { runnerAdmin.pairing || runnerAdmin.changingVisibility }
-
-    /// The screen from the system broadcast instead of screenshots, while one
-    /// runs (started from the home card).
-    private var broadcastSection: some View {
-        Section {
-            Toggle(isOn: Binding(get: { broadcastOn }, set: { on in
-                broadcastOn = on
-                SystemBroadcast.set(on)
-            })) {
-                Label(L10n.ui(.broadcastToggle), systemImage: "record.circle")
-            }
-        } footer: {
-            Text(L10n.ui(.broadcastFooter))
-        }
-    }
+    private var busy: Bool { runnerAdmin.changingVisibility }
 
     /// Settings › 远程服务: relays this phone is bound to.
     private var remoteServiceSection: some View {
@@ -221,6 +207,31 @@ struct OptionsView: View {
         }
     }
 
+    // MARK: - Control engine
+
+    /// One row: the choice and the link's state live on their own screen.
+    private var controlEngineSection: some View {
+        Section {
+            NavigationLink {
+                ControlEngineView(link: link)
+            } label: {
+                HStack {
+                    Label(L10n.ui(.controlEngineLabel), systemImage: "cpu")
+                    Spacer(minLength: 8)
+                    Text(engineName).foregroundColor(.secondary)
+                }
+            }
+        }
+    }
+
+    private var engineName: String {
+        switch controlEngine {
+        case .auto: return L10n.ui(.engineAuto)
+        case .coreDevice: return L10n.ui(.engineNoOverlay)
+        case .xctest: return L10n.ui(.engineCompatibility)
+        }
+    }
+
     /// The server's port. While stopped it is saved as soon as it is valid and
     /// used on the next start. While running it is only saved once the runner
     /// has moved to it (`movePort`): saved early, the status probe would look
@@ -252,12 +263,6 @@ struct OptionsView: View {
         guard let value = Int(portText), ServerPort.allowed.contains(value) else { return }
         movingPort = true
         defer { movingPort = false }
-        #if !LOOPCTRL_ALL_IN_ONE
-        if !runnerAdmin.isPaired {
-            await runnerAdmin.connect()
-            guard runnerAdmin.isPaired else { return }
-        }
-        #endif
         guard await runnerAdmin.setListenPort(value) else { return }
         appState.serverPort = value
         // The runner restarts its listener just after replying.
@@ -298,19 +303,9 @@ struct OptionsView: View {
         .padding(.vertical, 4)
     }
 
-    /// Changing who can reach the runner is a `config` call, which needs this
-    /// app paired with it: the first time, that asks for the user's approval.
-    /// The all-in-one runner shares this process and is told directly.
+    /// The runner shares this process and is told directly.
     private func setVisibility(_ target: RunnerAdmin.Visibility) async {
-        #if LOOPCTRL_ALL_IN_ONE
         await runnerAdmin.setVisibilityInProcess(target)
-        #else
-        if !runnerAdmin.isPaired {
-            await runnerAdmin.connect()
-            guard runnerAdmin.isPaired else { return }
-        }
-        await runnerAdmin.setVisibility(target)
-        #endif
     }
 
     @ViewBuilder private var connectionFooter: some View {
@@ -328,13 +323,6 @@ struct OptionsView: View {
             if !runner.isRunning {
                 Text(L10n.ui(.visibilityStoppedFooter))
             } else {
-                #if !LOOPCTRL_ALL_IN_ONE
-                if let notice = runnerAdmin.notice {
-                    Text(notice).foregroundColor(.orange)
-                } else if !runnerAdmin.isPaired || runnerAdmin.pairing {
-                    Text(L10n.ui(.remoteAccessApproveFooter))
-                }
-                #endif
                 switch runnerAdmin.visibility ?? .local {
                 case .local: Text(L10n.ui(.remoteAccessOffFooter))
                 case .lan: Text(L10n.ui(.remoteAccessOnFooter))
@@ -408,10 +396,6 @@ struct OptionsView: View {
             if !runner.isRunning {
                 Label(L10n.ui(.clientsNeedService), systemImage: "person.2")
                     .foregroundColor(.secondary)
-            } else if !runnerAdmin.isPaired {
-                // Two processes in both builds as far as /rpc is concerned:
-                // listing and revoking keys needs this app's own key.
-                RunnerConnectRows()
             } else {
                 if !runnerAdmin.clientsLoaded && runnerAdmin.notice == nil {
                     HStack { Spacer(); ProgressView(); Spacer() }
@@ -419,8 +403,7 @@ struct OptionsView: View {
                     Text(L10n.t(.noClients)).foregroundColor(.secondary)
                 }
                 ClientRows(clients: Array(runnerAdmin.clients.prefix(Self.inlineClientLimit)),
-                           pendingRevoke: $pendingRevoke,
-                           confirmDisconnect: $confirmDisconnect)
+                           pendingRevoke: $pendingRevoke)
                 NavigationLink {
                     AuthorizationView()
                 } label: {
@@ -435,9 +418,9 @@ struct OptionsView: View {
                         }
                     }
                 }
-                if !runnerAdmin.otherClients.isEmpty {
+                if !runnerAdmin.clients.isEmpty {
                     Button(role: .destructive) { confirmRevokeOthers = true } label: {
-                        Label(L10n.t(.revokeOthers), systemImage: "person.crop.circle.badge.xmark")
+                        Label(L10n.ui(.revokeAll), systemImage: "person.crop.circle.badge.xmark")
                     }
                 }
                 if let notice = runnerAdmin.notice {
@@ -447,7 +430,7 @@ struct OptionsView: View {
         } header: {
             Text(L10n.ui(.clientsSection))
         } footer: {
-            if runner.isRunning && runnerAdmin.isPaired && !runnerAdmin.clients.isEmpty {
+            if runner.isRunning && !runnerAdmin.clients.isEmpty {
                 Text(L10n.ui(.clientsSwipeFooter))
             }
         }

@@ -44,7 +44,8 @@ final class RunnerAdmin: ObservableObject {
         let autoApproved: Bool
     }
 
-    @Published private(set) var isPaired: Bool
+    /// The runner is in this process: this app is always connected.
+    var isPaired: Bool { true }
     /// The request waiting for an answer, if any (one per slot on the runner,
     /// so at most two: this device and everyone else).
     @Published private(set) var pendingRequests: [PairRequest] = []
@@ -52,7 +53,6 @@ final class RunnerAdmin: ObservableObject {
     @Published private(set) var recentRequests: [PairRequest] = []
     /// A pair_respond / pair_allow_recent call is in flight.
     @Published private(set) var answering = false
-    @Published private(set) var pairing = false
     /// Why the last operation failed, in the user's language; nil when fine.
     @Published private(set) var notice: String?
     @Published private(set) var clients: [Client] = []
@@ -94,33 +94,13 @@ final class RunnerAdmin: ObservableObject {
 
     init() {
         client = RunnerClient()
-        isPaired = client.isPaired
     }
 
-    var ownSessionID: String? { client.sessionID }
-    var otherClients: [Client] { clients.filter { $0.id != ownSessionID } }
-
-    // MARK: - Pairing
-
-    func connect() async {
-        guard !pairing else { return }
-        pairing = true
-        notice = nil
-        defer { pairing = false }
-        do {
-            try await client.pair()
-            isPaired = true
-            loopctrlLog("Runner admin: paired as \(client.sessionID ?? "?")")
-            await loadClients()
-        } catch {
-            handle(error)
-        }
-    }
+    var otherClients: [Client] { clients }
 
     // MARK: - Clients
 
     func loadClients() async {
-        guard client.isPaired else { isPaired = false; return }
         do {
             let result = try await client.call("config")
             clients = Self.parseClients(result["sessions"])
@@ -219,25 +199,7 @@ final class RunnerAdmin: ObservableObject {
     func revokeOthers() async {
         for other in otherClients {
             await revoke(other.id)
-            if !isPaired { return }
         }
-    }
-
-    /// Revoke this app's own key on the runner, then forget it here.
-    func disconnect() async {
-        if let own = ownSessionID {
-            _ = try? await client.call("config", ["revoke_session_id": own])
-        }
-        client.forget()
-        isPaired = false
-        clients = []
-        pendingRequests = []
-        recentRequests = []
-        clientsLoaded = false
-        visibility = nil
-        logLines = []
-        logsLoaded = false
-        loopctrlLog("Runner admin: disconnected")
     }
 
     // MARK: - Remote service pre-approvals
@@ -279,9 +241,6 @@ final class RunnerAdmin: ObservableObject {
     private static let relayCallTimeout: TimeInterval = 2
 
     private func relayCall(_ params: [String: Any]) async -> Bool {
-        #if !LOOPCTRL_ALL_IN_ONE
-        guard client.isPaired else { return false }
-        #endif
         do {
             let result = try await client.call("config", params, timeout: Self.relayCallTimeout)
             clients = Self.parseClients(result["sessions"])
@@ -297,34 +256,6 @@ final class RunnerAdmin: ObservableObject {
         (value as? [[String: Any]] ?? []).compactMap { row in
             guard let c = row["connection_id"] as? String, let k = row["key_id"] as? String else { return nil }
             return RelayPreApproval(connectionID: c, name: row["name"] as? String ?? "", keyID: k)
-        }
-    }
-
-    // MARK: - Stopping
-
-    /// Stop the runner's server over `/rpc` (`config{stop_server:true}`),
-    /// without bringing the runner to the front.
-    ///
-    /// The other way to stop it, `loopctrl://stop`, can only be delivered by
-    /// opening the runner: LoopCtrl leaves the screen, the runner ends its
-    /// test and XCTest exit()s it — if the bounce back to LoopCtrl doesn't
-    /// land, the user is left on the Home Screen, as if LoopCtrl had closed.
-    /// Over `/rpc` the runner replies, then stops and exits in the
-    /// background, and LoopCtrl stays where it is.
-    ///
-    /// Returns false when this app has no working key (never paired, or
-    /// revoked) or the call failed; the caller then falls back to the URL.
-    func stopServer() async -> Bool {
-        guard client.isPaired else { return false }
-        do {
-            _ = try await client.call("config", ["stop_server": true], timeout: 5)
-            loopctrlLog("Runner admin: stop_server sent")
-            return true
-        } catch RunnerClient.Failure.notRunning {
-            return true   // nothing left to stop
-        } catch {
-            handle(error)
-            return false
         }
     }
 
@@ -347,35 +278,8 @@ final class RunnerAdmin: ObservableObject {
 
     @Published private(set) var changingVisibility = false
 
-    /// Set who can reach the runner. Turning remote access on or off restarts
-    /// the runner's listener, so the reply can be lost; the state is read back
-    /// afterwards either way.
-    func setVisibility(_ target: Visibility) async {
-        guard target != visibility, !changingVisibility else { return }
-        changingVisibility = true
-        defer { changingVisibility = false }
-        var params: [String: Any]
-        switch target {
-        case .local: params = ["allow_remote_access": false]
-        case .lan: params = ["allow_remote_access": true, "nearby_discovery": false]
-        case .lanAndNearby: params = ["allow_remote_access": true, "nearby_discovery": true]
-        }
-        do {
-            _ = try await client.call("config", params)
-            loopctrlLog("Runner admin: visibility -> \(target)")
-        } catch RunnerClient.Failure.notRunning {
-            // The listener restarting under the reply; checked below.
-        } catch {
-            handle(error)
-        }
-        // Nearby confirms its advertisement a moment after it is switched on.
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
-        await loadClients()
-    }
-
-    #if LOOPCTRL_ALL_IN_ONE
     /// The runner shares this process and its UserDefaults: read its
-    /// remote-access choice directly instead of over /rpc, which needs pairing.
+    /// remote-access choice directly instead of over /rpc.
     func refreshInProcessVisibility() {
         let defaults = UserDefaults.standard
         guard defaults.bool(forKey: InProcessRunnerControl.remoteAccessKey) else {
@@ -423,12 +327,10 @@ final class RunnerAdmin: ObservableObject {
         try? await Task.sleep(nanoseconds: 800_000_000)
         refreshInProcessVisibility()
     }
-    #endif
 
     // MARK: - Logs
 
     func loadLogs() async {
-        guard client.isPaired else { isPaired = false; return }
         do {
             let result = try await client.call("logs", ["max_elements": Self.logLineLimit])
             let lines = result["lines"] as? [String] ?? []
@@ -447,18 +349,6 @@ final class RunnerAdmin: ObservableObject {
         case .notRunning:
             notice = L10n.t(.runnerNotRunningHint)
             pendingRequests = []
-        case .notPaired:
-            isPaired = false
-        case .keyRejected:
-            isPaired = false
-            clients = []
-            pendingRequests = []
-            recentRequests = []
-            notice = L10n.t(.keyRejectedHint)
-        case .pairDenied:
-            notice = L10n.t(.pairDeniedHint)
-        case .pairUnavailable(let seconds, _):
-            notice = String(format: L10n.t(.retryInSeconds), seconds)
         case .server(let message):
             notice = message
         case nil:

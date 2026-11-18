@@ -109,3 +109,24 @@ enum RemoteDeviceKeyStore {
         KeychainStore.clear(account: account(connectionID))
     }
 }
+
+/// The Cloudflare Access service token of one connection (a relay published
+/// behind Access): one Keychain item per connection, deleted with it.
+extension RemoteAccessToken {
+    private static func account(_ connectionID: String) -> String { "relay-access-\(connectionID)" }
+
+    static func save(id: String, secret: String, connectionID: String) {
+        guard let blob = try? JSONSerialization.data(withJSONObject: ["id": id, "secret": secret]) else { return }
+        KeychainStore.save(blob, account: account(connectionID))
+    }
+
+    static func headers(connectionID: String) -> [String: String] {
+        guard let blob = KeychainStore.load(account: account(connectionID)),
+              let obj = (try? JSONSerialization.jsonObject(with: blob)) as? [String: String] else { return [:] }
+        return headers(id: obj["id"], secret: obj["secret"])
+    }
+
+    static func delete(connectionID: String) {
+        KeychainStore.clear(account: account(connectionID))
+    }
+}

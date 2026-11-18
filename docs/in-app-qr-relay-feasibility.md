@@ -105,7 +105,7 @@ Shadowrocket while active; it does not compose with it.
 
 ### Background execution
 
-The current all-in-one runner relies on XCTest's `continuous` background mode.
+The current in-process runner relies on XCTest's `continuous` background mode.
 That is suitable for a development/sideload build, not a normal App Store
 product. A production relay client must be tested under:
 

@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -294,6 +295,10 @@ func TestEnrollTunnelAndForward(t *testing.T) {
 	req, _ := http.NewRequest("POST", public+"rpc?x=1", strings.NewReader(`{"v":1}`))
 	req.Header.Set("X-LoopCtrl-Relay-Connection", "forged")
 	req.Header.Set("Content-Type", "application/json")
+	accessHeaders := []string{"CF-Access-Client-Id", "CF-Access-Client-Secret", "Cf-Access-Jwt-Assertion"}
+	for _, name := range accessHeaders {
+		req.Header.Set(name, "test-only")
+	}
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -305,6 +310,11 @@ func TestEnrollTunnelAndForward(t *testing.T) {
 		t.Fatalf("forwarded %d %v", resp.StatusCode, got)
 	}
 	headers := got["headers"].(map[string]any)
+	for _, name := range accessHeaders {
+		if _, forwarded := headers[http.CanonicalHeaderKey(name)]; forwarded {
+			t.Fatalf("relay forwarded %s", name)
+		}
+	}
 	if headers["Content-Type"] != "application/json" || headers["Content-Length"] != "7" {
 		t.Fatalf("headers %v", headers)
 	}
@@ -518,5 +528,30 @@ func TestNormalize(t *testing.T) {
 	}
 	if got := normalizeServer("HTTPS://Example.COM/LoopCtrl-Relay/"); got != "example.com/LoopCtrl-Relay" {
 		t.Fatal(got)
+	}
+}
+
+func TestSourceBehindTrustedProxy(t *testing.T) {
+	rl := &relay{cfg: config{trustedHosts: []netip.Prefix{netip.MustParsePrefix("172.16.0.0/12")}}}
+	req := func(remote string, headers map[string]string) *http.Request {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.RemoteAddr = remote
+		for k, v := range headers {
+			r.Header.Set(k, v)
+		}
+		return r
+	}
+	for _, c := range []struct {
+		name string
+		r    *http.Request
+		want string
+	}{
+		{"cloudflared on the bridge", req("172.18.0.3:5555", map[string]string{"CF-Connecting-IP": "203.0.113.9"}), "203.0.113.9"},
+		{"X-Real-IP wins", req("172.18.0.3:5555", map[string]string{"X-Real-IP": "198.51.100.1", "CF-Connecting-IP": "203.0.113.9"}), "198.51.100.1"},
+		{"untrusted peer cannot claim an address", req("192.0.2.7:1", map[string]string{"CF-Connecting-IP": "203.0.113.9", "X-Real-IP": "198.51.100.1"}), "192.0.2.7"},
+	} {
+		if got := rl.source(c.r); got != c.want {
+			t.Errorf("%s: source = %q, want %q", c.name, got, c.want)
+		}
 	}
 }

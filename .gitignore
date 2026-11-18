@@ -18,6 +18,10 @@ Frameworks/
 build-sim/
 release/
 
+# Device Hub chrome renders (built locally from Xcode; Apple artwork, not source)
+LoopCtrlApp/Resources/DeviceChrome/*
+!LoopCtrlApp/Resources/DeviceChrome/.gitkeep
+
 # Per-developer signing (Scripts/setup-signing.sh)
 Config/Local.xcconfig
 
@@ -33,6 +37,9 @@ cli/selftest
 
 # Local test captures (third-party app screenshots and relay logs): never published
 docs/research/clef-test-*/
+
+# Local handoff notes (device UDIDs, relay hosts, internal state)
+HANDOFF-*.md
 
 # CodeGraph index
 .codegraph/

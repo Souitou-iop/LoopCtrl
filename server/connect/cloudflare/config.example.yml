@@ -1,0 +1,12 @@
+# Locally managed tunnel (alternative to the dashboard's remotely managed one).
+#   cloudflared tunnel login
+#   cloudflared tunnel create loopctrl-relay
+#   cloudflared tunnel route dns loopctrl-relay relay.example.com
+#   cloudflared tunnel --config config.yml run loopctrl-relay
+tunnel: <TUNNEL-UUID>
+credentials-file: /etc/cloudflared/<TUNNEL-UUID>.json
+
+ingress:
+  - hostname: relay.example.com
+    service: http://relay:8787       # or http://127.0.0.1:8787 when the relay runs on the host
+  - service: http_status:404

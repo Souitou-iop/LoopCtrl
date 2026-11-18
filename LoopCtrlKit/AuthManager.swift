@@ -274,8 +274,8 @@ class AuthManager {
 
     // MARK: - Remote service pre-approvals
 
-    /// Where pre-approvals are kept: this process's defaults (the runner's
-    /// container in the two-IPA build, the app's in the all-in-one build).
+    /// Where pre-approvals are kept: this process's defaults, shared by the
+    /// app and the runner.
     static let preApprovalsKey = "relayPreApprovals"
 
     /// Pre-approve the operators of a remote service connection: their
@@ -331,8 +331,7 @@ class AuthManager {
     /// Answer a waiting request from the LoopCtrl app's card, as the
     /// notification would. Returns false if it was no longer waiting.
     ///
-    /// Only for callers on the device itself: the in-process app, or the
-    /// app over loopback in the two-IPA build (see the runner's `config`).
+    /// Only for callers on the device itself: the in-process app.
     @discardableResult
     func respondToPendingRequest(id: String, allow: Bool) -> Bool {
         lock.lock()

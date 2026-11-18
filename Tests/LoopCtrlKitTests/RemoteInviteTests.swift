@@ -21,6 +21,22 @@ final class RemoteInviteTests: XCTestCase {
         XCTAssertTrue(invite.isHTTPS)
     }
 
+    func testAccessTokenLinkAndManual() throws {
+        let link = "loopctrl://connect?v=1&server=relay.example.com&code=7K3M-9QX2&cf_id=abc123.access&cf_secret=s3cr3t-value"
+        let invite = try RemoteInvite.parse(link, now: now)
+        XCTAssertEqual(invite.accessHeaders, ["CF-Access-Client-Id": "abc123.access", "CF-Access-Client-Secret": "s3cr3t-value"])
+        XCTAssertEqual(try RemoteInvite.parse(invite.link.absoluteString, now: now), invite)
+        let manual = try RemoteInvite.manual(server: "relay.example.com", code: "7K3M9QX2",
+                                             accessClientID: " abc123.access ", accessClientSecret: "s3cr3t-value", now: now)
+        XCTAssertEqual(manual.accessClientID, "abc123.access")
+        XCTAssertTrue(try RemoteInvite.manual(server: "relay.example.com", code: "7K3M9QX2", now: now).accessHeaders.isEmpty)
+        XCTAssertThrowsError(try RemoteInvite.parse("loopctrl://connect?v=1&server=relay.example.com&code=7K3M-9QX2&cf_id=abc&cf_secret=", now: now))
+        XCTAssertThrowsError(try RemoteInvite.manual(server: "relay.example.com", code: "7K3M9QX2",
+                                                     accessClientID: "only-id", accessClientSecret: "", now: now)) { error in
+            XCTAssertEqual(error as? RemoteInvite.ParseError, .invalidAccessToken)
+        }
+    }
+
     func testLinkRoundTrip() throws {
         let invite = try RemoteInvite.parse("loopctrl://connect?v=1&server=relay.example.com:8443&code=7k3m9qx2&op=\(opA)&pin=\(pinHex)", now: now)
         XCTAssertEqual(invite.serverDisplay, "relay.example.com:8443")

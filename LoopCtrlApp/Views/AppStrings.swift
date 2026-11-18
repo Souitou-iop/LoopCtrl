@@ -13,14 +13,25 @@ extension L10n {
         case diskImageLabel, mounted, notMounted, unavailable
         case serviceLabel
         case mountDiskImage, setupRow
-        case runnerOpenFailed, runnerStartFailed
+        case runnerStartFailed
         case localAddress, lanAddress, noWiFi, copied
         case controlPage
-        case broadcastToggle, broadcastFooter, broadcastStart, broadcastRunning
-        case remoteAccess, remoteAccessOnFooter, remoteAccessOffFooter, remoteAccessApproveFooter
+        case broadcastToggle, broadcastStart, broadcastRunning
+        case remoteAccess, remoteAccessOnFooter, remoteAccessOffFooter
         case portLabel, portFooter, portRunningFooter, portInvalid, portReset, portApply
         // Settings sheet
         case connectionSection, setupSection, clientsSection, diagnosticsSection
+        case controlEngineLabel, engineAuto, engineNoOverlay, engineCompatibility
+        case engineRestartNeeded, engineUnavailableOld
+        case engineAutoDetail, engineNoOverlayDetail, engineCompatibilityDetail, engineFellBack
+        case quitToApply, quitConfirm
+        // CoreDevice link
+        case linkSection, linkStatus, linkConnected, linkStandby, linkDisconnected
+        case linkCellularBlocked, linkConnecting, linkReconnect
+        case linkServiceNotStarted, linkNoAnswer, linkTunnelOff
+        case cellularLink, cellStepVPN, cellShortcutVPN, cellStepOff, cellStepConnect, cellStepOn, cellOpenSettings
+        case cellShortcutRun, cellShortcutHow, cellShortcutName, cellShortcutSetOff, cellShortcutSetOn
+        case cellShortcutCreate
         case visibilityThisDevice, visibilityLAN, visibilityNearby
         case visibilityNearbyFooter, visibilityNearbyPendingFooter, visibilityStoppedFooter
         case stepsDone, diskImageMounted
@@ -92,10 +103,7 @@ extension L10n {
         .noWiFi: [.en: "Not on Wi-Fi", .zhHans: "未连接 Wi-Fi", .zhHant: "未連接 Wi-Fi"],
         .controlPage: [.en: "Control page", .zhHans: "网页控制", .zhHant: "網頁控制"],
         .broadcastToggle: [.en: "System Broadcast", .zhHans: "系统录屏推流", .zhHant: "系統錄影推流"],
-        .broadcastFooter: [.en: "The remote screen comes from iOS screen recording instead of screenshots: up to 60 fps, less delay, cooler phone. Start it on the home screen each time; it shows the red recording indicator, and screenshots take over again when it ends. Limit: some apps block being recorded, so nothing can be captured while they're on screen.",
-                           .zhHans: "远程画面改由 iOS 系统录屏提供，不再逐帧截图：最高 60 帧、延迟更低、手机更凉。每次需在首页点一下开始；运行时会显示红色录屏标记，结束后自动回到截图。局限：部分 App 会限制被录屏，切到这类 App 时画面抓取不到。",
-                           .zhHant: "遠端畫面改由 iOS 系統錄影提供，不再逐格截圖：最高 60 格、延遲更低、手機更涼。每次需在首頁點一下開始；執行時會顯示紅色錄影標記，結束後自動回到截圖。侷限：部分 App 會限制被錄影，切到這類 App 時畫面擷取不到。"],
-        .broadcastStart: [.en: "Start", .zhHans: "开始", .zhHant: "開始"],
+        .broadcastStart: [.en: "Start System Broadcast", .zhHans: "开始系统录屏推流", .zhHant: "開始系統錄影推流"],
         .broadcastRunning: [.en: "Broadcasting", .zhHans: "推流中", .zhHant: "推流中"],
         .copied: [.en: "Copied", .zhHans: "已复制", .zhHant: "已複製"],
         .portLabel: [.en: "Port", .zhHans: "端口", .zhHant: "連接埠"],
@@ -117,9 +125,6 @@ extension L10n {
         .remoteAccessOffFooter: [.en: "Only apps on this iPhone can connect.",
                                  .zhHans: "只有这台 iPhone 上的 App 可以连接。",
                                  .zhHant: "只有這台 iPhone 上的 App 可以連線。"],
-        .remoteAccessApproveFooter: [.en: "The first time, allow LoopCtrl in the prompt that appears so it can change this setting.",
-                                     .zhHans: "首次使用时，请在弹出的提示中允许 LoopCtrl，才能更改此设置。",
-                                     .zhHant: "首次使用時，請在跳出的提示中允許 LoopCtrl，才能變更此設定。"],
         .pairingLabel: [.en: "Pairing", .zhHans: "配对", .zhHant: "配對"],
         .paired: [.en: "Paired", .zhHans: "已配对", .zhHant: "已配對"],
         .notPaired: [.en: "Not paired", .zhHans: "未配对", .zhHant: "未配對"],
@@ -130,15 +135,56 @@ extension L10n {
         .serviceLabel: [.en: "Service", .zhHans: "服务", .zhHant: "服務"],
         .mountDiskImage: [.en: "Mount Disk Image", .zhHans: "挂载磁盘镜像", .zhHant: "掛載磁碟映像"],
         .setupRow: [.en: "Pairing & Disk Image", .zhHans: "配对与磁盘镜像", .zhHant: "配對與磁碟映像"],
-        .runnerOpenFailed: [.en: "Couldn't open the runner. Install LoopCtrlUITests-Runner with SideStore (or your own signing), then try again.",
-                            .zhHans: "无法打开 runner。请用 SideStore（或自己的签名）安装 LoopCtrlUITests-Runner 后重试。",
-                            .zhHant: "無法開啟 runner。請用 SideStore（或自己的簽名）安裝 LoopCtrlUITests-Runner 後重試。"],
         .runnerStartFailed: [.en: "Couldn't start the runner. Logs in Settings have the details.",
                              .zhHans: "无法启动 runner，详情见设置中的日志。",
                              .zhHant: "無法啟動 runner，詳情見設定中的日誌。"],
 
         // Settings sheet
         .connectionSection: [.en: "Connection", .zhHans: "连接", .zhHant: "連線"],
+        .controlEngineLabel: [.en: "Control Engine", .zhHans: "控制引擎", .zhHant: "控制引擎"],
+        .engineAutoDetail: [.en: "No Overlay when the link answers, otherwise Compatibility",
+                            .zhHans: "通道可用时无遮罩，否则兼容", .zhHant: "通道可用時無遮罩，否則相容"],
+        .engineNoOverlayDetail: [.en: "CoreDevice · no Automation Running banner",
+                                 .zhHans: "CoreDevice · 不显示 Automation Running", .zhHant: "CoreDevice · 不顯示 Automation Running"],
+        .engineCompatibilityDetail: [.en: "XCTest · every iOS version",
+                                     .zhHans: "XCTest · 适用于所有 iOS 版本", .zhHant: "XCTest · 適用於所有 iOS 版本"],
+        .engineFellBack: [.en: "Compatibility (fallback)", .zhHans: "兼容（已回退）", .zhHant: "相容（已回退）"],
+        .quitToApply: [.en: "Quit LoopCtrl", .zhHans: "退出 LoopCtrl", .zhHant: "結束 LoopCtrl"],
+        .quitConfirm: [.en: "The service stops. Open LoopCtrl again to start it with the new engine.",
+                       .zhHans: "服务会停止。重新打开 LoopCtrl 后以新引擎启动。",
+                       .zhHant: "服務會停止。重新打開 LoopCtrl 後以新引擎啟動。"],
+        .linkSection: [.en: "CoreDevice Link", .zhHans: "CoreDevice 通道", .zhHant: "CoreDevice 通道"],
+        .linkStatus: [.en: "Status", .zhHans: "状态", .zhHant: "狀態"],
+        .linkConnected: [.en: "Connected", .zhHans: "已连接", .zhHant: "已連線"],
+        .linkStandby: [.en: "Standby", .zhHans: "待命", .zhHant: "待命"],
+        .linkDisconnected: [.en: "Not Connected", .zhHans: "未连接", .zhHant: "未連線"],
+        .linkCellularBlocked: [.en: "Blocked on Cellular", .zhHans: "蜂窝受限", .zhHant: "行動網路受限"],
+        .linkConnecting: [.en: "Connecting…", .zhHans: "连接中…", .zhHant: "連線中…"],
+        .linkReconnect: [.en: "Connect", .zhHans: "连接", .zhHant: "連線"],
+        .linkServiceNotStarted: [.en: "The service did not start.", .zhHans: "服务未能启动。", .zhHant: "服務未能啟動。"],
+        .linkNoAnswer: [.en: "The link did not answer.", .zhHans: "通道没有应答。", .zhHant: "通道沒有回應。"],
+        .linkTunnelOff: [.en: "The loopback VPN is off (LocalDevVPN, Shadowrocket).",
+                         .zhHans: "回环 VPN 未开启（LocalDevVPN、Shadowrocket）。",
+                         .zhHant: "回環 VPN 未開啟（LocalDevVPN、Shadowrocket）。"],
+        .cellularLink: [.en: "Cellular Link", .zhHans: "蜂窝直连", .zhHant: "行動網路直連"],
+        .cellStepVPN: [.en: "Turn On the Loopback VPN", .zhHans: "开启回环 VPN", .zhHant: "開啟回環 VPN"],
+        .cellShortcutVPN: [.en: "Shadowrocket · Start (or Set VPN · On)", .zhHans: "Shadowrocket · 开启（或 设定 VPN · 打开）",
+                           .zhHant: "Shadowrocket · 開啟（或 設定 VPN · 打開）"],
+        .cellStepOff: [.en: "Turn Off Cellular Data", .zhHans: "关闭蜂窝数据", .zhHant: "關閉行動數據"],
+        .cellStepConnect: [.en: "Connect the Link", .zhHans: "建立通道", .zhHant: "建立通道"],
+        .cellStepOn: [.en: "Turn Cellular Data Back On", .zhHans: "重新打开蜂窝数据", .zhHant: "重新打開行動數據"],
+        .cellOpenSettings: [.en: "Open Settings", .zhHans: "打开设置", .zhHant: "打開設定"],
+        .cellShortcutRun: [.en: "Run Shortcut", .zhHans: "运行快捷指令", .zhHant: "執行捷徑"],
+        .cellShortcutHow: [.en: "Set Up the Shortcut", .zhHans: "创建快捷指令", .zhHant: "建立捷徑"],
+        .cellShortcutName: [.en: "Name", .zhHans: "名称", .zhHant: "名稱"],
+        .cellShortcutSetOff: [.en: "Set Cellular Data · Off", .zhHans: "设定蜂窝数据 · 关闭", .zhHant: "設定行動數據 · 關閉"],
+        .cellShortcutSetOn: [.en: "Set Cellular Data · On", .zhHans: "设定蜂窝数据 · 打开", .zhHant: "設定行動數據 · 打開"],
+        .cellShortcutCreate: [.en: "New Shortcut", .zhHans: "新建快捷指令", .zhHant: "新增捷徑"],
+        .engineAuto: [.en: "Automatic", .zhHans: "自动", .zhHant: "自動"],
+        .engineNoOverlay: [.en: "No Overlay", .zhHans: "无遮罩", .zhHant: "無遮罩"],
+        .engineCompatibility: [.en: "Compatibility", .zhHans: "兼容", .zhHant: "相容"],
+        .engineRestartNeeded: [.en: "Restart LoopCtrl to apply", .zhHans: "重启 LoopCtrl 后生效", .zhHant: "重新啟動 LoopCtrl 後生效"],
+        .engineUnavailableOld: [.en: "No Overlay needs iOS 27 or later", .zhHans: "无遮罩需要 iOS 27 或更高版本", .zhHant: "無遮罩需要 iOS 27 或更新版本"],
         .setupSection: [.en: "Setup", .zhHans: "准备", .zhHant: "準備"],
         .clientsSection: [.en: "Clients", .zhHans: "客户端", .zhHant: "用戶端"],
         .diagnosticsSection: [.en: "Diagnostics", .zhHans: "诊断", .zhHant: "診斷"],

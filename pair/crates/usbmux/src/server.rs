@@ -619,7 +619,7 @@ mod tests {
         let v4: IpAddr = "192.168.31.31".parse().unwrap();
         let v6: IpAddr = "fd00::1234:5678".parse().unwrap();
         hub.add_network_device(UDID, v4);
-        hub.add_network_device("00008150-000878A02699401C", v6);
+        hub.add_network_device("00008150-0000000000000000", v6);
         let devices = addr.connect(1).await.unwrap().get_devices().await.unwrap();
         let types: Vec<_> = devices.iter().map(|d| d.connection_type.clone()).collect();
         assert_eq!(types, [Connection::Network(v4), Connection::Network(v6)]);

@@ -63,7 +63,7 @@ final class URLSchemeHandler {
 
     /// The `port` of the newest pending `loopctrl://start?port=…`, left queued.
     /// Read before the listener opens, so a cold start already binds the port
-    /// the LoopCtrl app asked for (the two-IPA runner can't read its setting).
+    /// the LoopCtrl app asked for.
     func pendingStartPort() -> UInt16? {
         for u in EarlyURLHook.drainURLs() { record(u) }
         lock.lock()

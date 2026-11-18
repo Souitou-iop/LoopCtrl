@@ -1,0 +1,54 @@
+--- a/ffi/src/dvt/ax.rs
++++ b/ffi/src/dvt/ax.rs
+@@ -4,7 +4,10 @@
+     IdeviceFfiError, core_device_proxy::AdapterHandle, ffi_err, rsd::RsdHandshakeHandle,
+     run_sync_local,
+ };
+-use idevice::dvt::ax::{AxClient, AxElement};
++use idevice::{
++    IdeviceError,
++    dvt::ax::{AxClient, AxElement},
++};
+ 
+ /// Opaque handle to an AX client.
+ pub struct AxHandle(pub AxClient);
+@@ -25,7 +28,17 @@
+     let res = run_sync_local(async {
+         let adapter_ref = unsafe { &mut (*adapter).0 };
+         let handshake_ref = unsafe { &mut (*handshake).0 };
+-        AxClient::connect_rsd(adapter_ref, handshake_ref).await
++        match tokio::time::timeout(
++            Duration::from_secs(3),
++            AxClient::connect_rsd(adapter_ref, handshake_ref),
++        )
++        .await
++        {
++            Ok(result) => result,
++            Err(_) => Err(IdeviceError::UnexpectedResponse(
++                "remote accessibility: connect timed out".into(),
++            )),
++        }
+     });
+     match res {
+         Ok(client) => {
+@@ -50,9 +63,17 @@
+         return ffi_err!(IdeviceError::FfiInvalidArg);
+     }
+     let res = run_sync_local(async {
+-        unsafe { &mut (*handle).0 }
+-            .walk(max_elements.max(1), Duration::from_millis(budget_ms.max(100)))
+-            .await
++        let budget = Duration::from_millis(budget_ms.max(100));
++        let walk = unsafe { &mut (*handle).0 }.walk(max_elements.max(1), budget);
++        // A single AXP request has its own 3s timeout, but a slow tree can
++        // spend that per element and outlive the caller's RPC deadline. Bound
++        // the whole walk so page_source cannot hold the UI queue hostage.
++        match tokio::time::timeout(budget + Duration::from_millis(500), walk).await {
++            Ok(result) => result,
++            Err(_) => Err(IdeviceError::UnexpectedResponse(
++                "remote accessibility: walk timed out".into(),
++            )),
++        }
+     });
+     match res {
+         Ok(elements) => match serde_json::to_string(&json_elements(&elements)) {

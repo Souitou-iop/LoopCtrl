@@ -1,0 +1,136 @@
+diff --git a/ffi/src/core_device/mod.rs b/ffi/src/core_device/mod.rs
+index e03978a..a8cf58d 100644
+--- a/ffi/src/core_device/mod.rs
++++ b/ffi/src/core_device/mod.rs
+@@ -7,5 +7,6 @@ pub mod display_stream;
+ pub mod file_service;
+ pub mod hid;
+ pub mod icon_service;
++pub mod orientation;
+ pub mod pasteboard;
+ pub mod screencapture;
+diff --git a/ffi/src/core_device/orientation.rs b/ffi/src/core_device/orientation.rs
+new file mode 100644
+index 0000000..177fbe8
+--- /dev/null
++++ b/ffi/src/core_device/orientation.rs
+@@ -0,0 +1,119 @@
++use std::{
++    ffi::{CString, c_char},
++    ptr::null_mut,
++};
++
++use idevice::{
++    ReadWrite, RsdService,
++    core_device::{Orientation, OrientationServiceClient, RotationDirection},
++};
++
++use crate::{
++    IdeviceFfiError, core_device_proxy::AdapterHandle, ffi_err, rsd::RsdHandshakeHandle,
++    run_sync_local,
++};
++
++pub struct OrientationHandle(pub OrientationServiceClient<Box<dyn ReadWrite>>);
++
++#[repr(C)]
++pub struct OrientationStateC {
++    pub orientation: *mut c_char,
++    pub non_flat_orientation: *mut c_char,
++    pub locked: i32,
++}
++
++fn orientation_name(orientation: &Orientation) -> String {
++    match orientation {
++        Orientation::Portrait => "portrait".to_string(),
++        Orientation::PortraitUpsideDown => "portraitUpsideDown".to_string(),
++        Orientation::LandscapeLeft => "landscapeLeft".to_string(),
++        Orientation::LandscapeRight => "landscapeRight".to_string(),
++        Orientation::FaceUp => "faceUp".to_string(),
++        Orientation::FaceDown => "faceDown".to_string(),
++        Orientation::Unknown(value) => value.clone(),
++    }
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn orientation_connect_rsd(
++    adapter: *mut AdapterHandle,
++    handshake: *mut RsdHandshakeHandle,
++    handle: *mut *mut OrientationHandle,
++) -> *mut IdeviceFfiError {
++    if adapter.is_null() || handshake.is_null() || handle.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let res = run_sync_local(async {
++        let adapter_ref = unsafe { &mut (*adapter).0 };
++        let handshake_ref = unsafe { &mut (*handshake).0 };
++        OrientationServiceClient::connect_rsd(adapter_ref, handshake_ref).await
++    });
++    match res {
++        Ok(client) => {
++            unsafe { *handle = Box::into_raw(Box::new(OrientationHandle(client))) };
++            null_mut()
++        }
++        Err(e) => ffi_err!(e),
++    }
++}
++
++/// `direction`: 0 = left (counter-clockwise), 1 = right (clockwise).
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn orientation_rotate_rsd(
++    handle: *mut OrientationHandle,
++    direction: i32,
++    out: *mut OrientationStateC,
++) -> *mut IdeviceFfiError {
++    if handle.is_null() || out.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let direction = match direction {
++        0 => RotationDirection::Left,
++        1 => RotationDirection::Right,
++        _ => return ffi_err!(IdeviceError::FfiInvalidArg),
++    };
++    let res = run_sync_local(async {
++        unsafe { &mut (*handle).0 }.rotate(direction).await
++    });
++    match res {
++        Ok(state) => {
++            let orientation = CString::new(orientation_name(&state.orientation)).unwrap_or_default();
++            let non_flat =
++                CString::new(orientation_name(&state.non_flat_orientation)).unwrap_or_default();
++            unsafe {
++                *out = OrientationStateC {
++                    orientation: orientation.into_raw(),
++                    non_flat_orientation: non_flat.into_raw(),
++                    locked: if state.locked { 1 } else { 0 },
++                };
++            }
++            null_mut()
++        }
++        Err(e) => ffi_err!(e),
++    }
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn orientation_free_state(state: *mut OrientationStateC) {
++    if state.is_null() {
++        return;
++    }
++    unsafe {
++        let state = &mut *state;
++        if !state.orientation.is_null() {
++            drop(CString::from_raw(state.orientation));
++            state.orientation = null_mut();
++        }
++        if !state.non_flat_orientation.is_null() {
++            drop(CString::from_raw(state.non_flat_orientation));
++            state.non_flat_orientation = null_mut();
++        }
++    }
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn orientation_free(handle: *mut OrientationHandle) {
++    if !handle.is_null() {
++        drop(unsafe { Box::from_raw(handle) });
++    }
++}

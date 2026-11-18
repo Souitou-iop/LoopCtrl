@@ -10,10 +10,8 @@ The export carries the rounded-square mask as alpha. iOS composites a
 transparent icon on black and applies its own mask, so the export is
 flattened onto white (the icon's own fill) first. Writes:
 
-  - Config/RunnerIcon/*.png (via Scripts/make-runner-icons.py), the XCTest
-    Runner's home-screen icons
-  - LoopCtrlKit/RemoteIcon.swift (the 180x180 runner icon, base64-inlined for
-    the /remote web app)
+  - Config/RemoteIcon/AppIcon180.png (the /remote page's 180x180 icon)
+  - LoopCtrlKit/RemoteIcon.swift (that icon, base64-inlined for /remote)
   - LoopCtrlApp/Assets.xcassets/AppIconDisplay.imageset (the export as is, mask
     included, at 512 px: the home screen shows the icon at 112 pt, and the
     compiled app icon only hands out its 120 px fallback)
@@ -21,7 +19,6 @@ flattened onto white (the icon's own fill) first. Writes:
     python3 generate_icon.py   # needs Pillow
 """
 import base64
-import runpy
 from pathlib import Path
 
 from PIL import Image
@@ -46,14 +43,14 @@ DISPLAY_CONTENTS = """\
   }
 }
 """
-RUNNER_ICONS = REPO / "Scripts/make-runner-icons.py"
-REMOTE_ICON_PNG = REPO / "Config/RunnerIcon/AppIcon60x60@3x.png"
+REMOTE_ICON_DIR = REPO / "Config/RemoteIcon"
+REMOTE_ICON_PNG = REMOTE_ICON_DIR / "AppIcon180.png"
 REMOTE_ICON_SWIFT = REPO / "LoopCtrlKit/RemoteIcon.swift"
 REMOTE_ICON_TEMPLATE = """\
 import Foundation
 
-/// Home Screen icon for the /remote page (GET /remote/icon.png): the runner's
-/// own 180×180 icon, Config/RunnerIcon/AppIcon60x60@3x.png, inlined like the
+/// Home Screen icon for the /remote page (GET /remote/icon.png): the app's
+/// 180×180 icon, Config/RemoteIcon/AppIcon180.png, inlined like the
 /// page itself so the server needs no bundle resources.
 enum RemoteIcon {
     static let png: Data = Data(base64Encoded: base64, options: .ignoreUnknownCharacters) ?? Data()
@@ -78,7 +75,9 @@ def main() -> None:
     (DISPLAY_DIR / "Contents.json").write_text(DISPLAY_CONTENTS)
     print(f"✅ {DISPLAY_DIR.relative_to(REPO)}")
 
-    runpy.run_path(str(RUNNER_ICONS), run_name="__main__")
+    REMOTE_ICON_DIR.mkdir(exist_ok=True)
+    rgba.resize((180, 180), Image.LANCZOS).save(REMOTE_ICON_PNG, "PNG", optimize=True)
+    print(f"✅ {REMOTE_ICON_PNG.relative_to(REPO)}")
 
     b64 = base64.b64encode(REMOTE_ICON_PNG.read_bytes()).decode()
     lines = "\n".join(b64[i:i + 100] for i in range(0, len(b64), 100))

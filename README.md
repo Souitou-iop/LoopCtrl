@@ -40,7 +40,13 @@ the screen and tap, swipe and type in any app, the way you would.
 Use `127.0.0.1` when the agent runs on the phone itself (Minis, for example).
 For an agent on a computer on the same Wi-Fi, switch on **LAN Access** and use
 the address the app shows. From anywhere else, connect through a
-[remote service](#remote) or a [tailnet](#tailnet).
+[remote service](#remote) (your relay, optionally behind
+[Cloudflare Access](server/connect/cloudflare/README.md)) or a [tailnet](#tailnet).
+
+Agents drive the phone with the CLI, the MCP server or the Python client the
+phone serves, never by clicking the web control page in a browser: that page is
+for people, and an agent using it through a browser plugin is slower and cannot
+see the view tree.
 
 > [!CAUTION]
 > **A paired client controls the whole phone**: every app, every screen,
@@ -102,7 +108,7 @@ sequenceDiagram
 3. **Pair once.** On iOS 27 and later, pair on the phone. Below iOS 27, pair
    once over USB with [LoopCtrl Pair](pair/)
    or import a pairing file. See [Requirements](#requirements).
-4. **Mount the disk image.** Connect LocalDevVPN or Shadowrocket, open
+4. **Mount the disk image.** Connect a tunnel app (LocalDevVPN, Shadowrocket, Surge or Loon), open
    LoopCtrl and tap **Mount Disk Image**. The app walks you through it.
 5. **Start.** Tap **Start Server**. The first time, iOS asks for your passcode
    and for **Notifications** and **Local Network**. Allow both: notifications
@@ -166,8 +172,12 @@ pair and which Developer Disk Image the app mounts:
 For every version:
 
 - **A tunnel app** for the loopback: [LocalDevVPN](https://apps.apple.com/app/localdevvpn/id6755608044),
-  or Shadowrocket with Settings → Other → "Include Route 10.7.0.1/32" on. It
-  reflects one private address back to the phone and routes no other traffic.
+  Shadowrocket with Settings → Other → "Include Route 10.7.0.1/32" on,
+  Surge 5.23+ (a module with `[General] ipv6-vif = disabled`, `tun-included-routes = %INSERT% 10.7.0.1/32`
+  and `[IP Rewrite] 10.7.0.1 = reflect`; start it with `surge:///start`), or Loon
+  Build 1007+ (`ipv6-vif = off`, `include-tun = 10.7.0.1/32` and a plugin with
+  `[IP Rewrite] 10.7.0.1 = reflect`; `loon://on`). Follow the Surge and Loon manuals for
+  where these lines go. The tunnel app reflects one private address back to the phone and routes no other traffic.
 - **Wi-Fi.** Any network works; cellular alone doesn't.
 - **Disk images** are downloaded once from
   [doronz88/DeveloperDiskImage](https://github.com/doronz88/DeveloperDiskImage),
@@ -300,6 +310,9 @@ juggling two VPNs.
   [server/docs/self-host-relay.md](server/docs/self-host-relay.md).
 - **Headscale** with your own DERP server, for a tailnet:
   [server/docs/self-host-headscale.md](server/docs/self-host-headscale.md).
+- **Cloudflare Tunnel + Access** in front of the same relay, with no open port and a
+  service token for the phone and agents:
+  [server/connect/cloudflare/](server/connect/cloudflare/README.md).
 - An operator CLI for driving a phone through the relay.
 
 The app's side of the relay contract is
@@ -316,11 +329,17 @@ JSON-RPC 2.0 over `POST /rpc`, inside an encrypted envelope. There is no
 plaintext mode. `GET /schema` lists every method and parameter, and
 [`SKILL.md`](SKILL.md) is the manual the phone serves at `GET /skill`.
 
-- **See**: `page_source`, `find_element`, `screen_text` (on-device OCR), `screenshot`, `collect`
-- **Touch**: `tap`, `double_tap`, `long_press`, `tap_element`, `find_and_tap`, `swipe`, `scroll`, `scroll_to_element`, `page`, `drag`
+- **See**: `page_source`, `find_element`, `screen_text` (on-device OCR), `screenshot`, `collect`.
+  On the CoreDevice engine the tree is flat (no containers, no `hittable`), costs about
+  12 ms per element (a dense screen can come back `truncated`), has no frames for widget
+  content, and is **unavailable on a cellular-only link**, where `page_source`,
+  `find_element`, `read_value`, `collect` and `scroll_to_element` fail while input and
+  `screenshot` keep working ([details](docs/cellular-link.md)). `device_info.capabilities`
+  carries `coredevice_tree` when it can be read. `device_orientation` stays "unknown" until the first `rotate`, and turning the phone by hand does not update it.
+- **Touch**: `tap`, `double_tap`, `long_press`, `tap_element`, `find_and_tap`, `swipe`, `scroll`, `scroll_to_element`, `page`, `drag`, `touch`
 - **Type**: `type`, `clear_text`
 - **Apps**: `resolve_app`, `launch_app`, `activate_app`, `terminate_app`, `list_apps`, `open_url`
-- **Device**: `device_info`, `home`, `lock`, `unlock`, `is_locked`, `volume`, `clipboard`, `keep_awake`, `system_screenshot`, `wait`
+- **Device**: `device_info`, `home`, `lock`, `unlock`, `is_locked`, `volume`, `button`, `clipboard`, `keep_awake`, `system_screenshot`, `wait`
 - **Server**: `config`, `logs`, `reset`, `stream_ticket`
 
 `device_info` reports a `capabilities` list, so a client checks features
@@ -336,6 +355,12 @@ single-use ticket from `stream_ticket`.
 |---|---|---|
 | Python, [`Scripts/loopctrl_rpc.py`](Scripts/loopctrl_rpc.py) | `/skill/clients/python` | Any OS. Standard library only; pairing over the network also needs `cryptography`. Includes `scan` and `--nearby`. |
 | Static CLI, [`cli/`](cli/) | `/skill/clients/cli` + `/skill/clients/cli.sh` | Sandboxes with no interpreter. `aarch64-linux-musl`, no dependencies; run it as `sh loopctrl.sh …`. |
+| MCP server, `loopctrl_rpc.py … mcp` | the Python client | Agents that only speak MCP (Claude Desktop, Cursor): `claude mcp add loopctrl -- python3 loopctrl_rpc.py --host <phone>:8300 mcp`. Tools `loopctrl_call`, `loopctrl_run` (a batch in one round trip), `loopctrl_screenshot`. |
+
+`run '<json steps>'` (Python) and `call run_steps` (any client) send a batch of up to 20 steps
+that runs on the phone in one round trip. Behind Cloudflare Access, set `LOOPCTRL_RELAY_URL`
+to the relay's HTTPS URL and set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`.
+Pass the phone's address on that same HTTPS origin as `--host`.
 
 ```bash
 curl -o loopctrl_rpc.py http://<phone>:8300/skill/clients/python
@@ -382,7 +407,7 @@ the [cross-app playbook design](docs/research/operation-playbook-design.md),
 
 | Folder | What | Released as |
 |---|---|---|
-| (root) | The app and the runner on the phone | tag `vX.Y.Z`: `LoopCtrl.ipa` |
+| (root) | The iPhone app, with the automation runner embedded | tag `vX.Y.Z`: `LoopCtrl.ipa` |
 | [`server/`](server/) | The relay and the Headscale templates, to host the connection layer yourself | tag `server-vX.Y.Z`: `ghcr.io/souitou-iop/loopctrl-relay` |
 | [`pair/`](pair/) | LoopCtrl Pair, the USB pairing helper for Windows, macOS, Linux and Android | tag `pair-vX.Y.Z`: installers on the release |
 
@@ -413,13 +438,6 @@ make ipa                     # → LoopCtrl.ipa
   there, not in Xcode.
 - [`docs/runner-merge-spike.md`](docs/runner-merge-spike.md) (in Chinese)
   explains how LoopCtrl loads the runner in-process.
-- **The older two-app build** is still there as a fallback: `make ipa-twoapp`
-  builds `LoopCtrl-TwoApp.ipa` and `LoopCtrlUITests-Runner.ipa`, the app and
-  the runner as two apps (`Scripts/package-release.sh --two-app` packages
-  them). It costs two sideloading slots and can't take remote connections.
-  With a paid account you can also run that runner from Xcode: `make build`,
-  open `LoopCtrl.xcodeproj`, pick the **LoopCtrl** scheme and run
-  **Product → Test**.
 - **The CLI** builds separately with Docker or `zig`: `make -C cli build`,
   `make -C cli test`, or `make -C cli macos` for a macOS client with Nearby
   support. `cli/loopctrl` is committed because the runner bundles it, so
@@ -435,6 +453,10 @@ make ipa                     # → LoopCtrl.ipa
 
 <a id="security"></a>
 ## Security model
+
+**Distribution.** LoopCtrl is sideload-only. The iOS app uses private
+XCTest/SpringBoard APIs, a Developer Disk Image and an in-process XCTest
+bundle; it is not App Store-compatible. See [`SECURITY.md`](SECURITY.md).
 
 - The server listens on `127.0.0.1` until you widen access, and each widening
   is a switch on the phone.

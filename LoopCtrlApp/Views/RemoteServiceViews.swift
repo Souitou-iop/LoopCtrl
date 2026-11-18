@@ -189,6 +189,8 @@ struct AddConnectionSheet: View {
     @State private var manualOpen = false
     @State private var manualServer = ""
     @State private var manualCode = ""
+    @State private var manualAccessID = ""
+    @State private var manualAccessSecret = ""
     @State private var scenario = MockRemoteServiceClient.Scenario.success
 
     var body: some View {
@@ -228,6 +230,14 @@ struct AddConnectionSheet: View {
                             .textInputAutocapitalization(.characters)
                             .autocorrectionDisabled()
                             .font(.system(.body, design: .monospaced))
+                        TextField(L10n.rs(.accessClientID), text: $manualAccessID)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.footnote, design: .monospaced))
+                        SecureField(L10n.rs(.accessClientSecret), text: $manualAccessSecret)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.footnote, design: .monospaced))
                         Button(L10n.rs(.continueButton)) { acceptManual() }
                             .disabled(manualServer.isEmpty || manualCode.isEmpty)
                     } label: {
@@ -305,6 +315,7 @@ struct AddConnectionSheet: View {
     private func acceptManual() {
         do {
             let invite = try RemoteInvite.manual(server: manualServer, code: manualCode,
+                                                 accessClientID: manualAccessID, accessClientSecret: manualAccessSecret,
                                                  allowInsecureLoopback: RemoteServiceStore.allowInsecureLoopback)
             error = nil
             confirming = invite
@@ -1195,9 +1206,6 @@ struct RemoteConnectionDetailView: View {
                     Button {
                         Task {
                             syncing = true
-                            #if !LOOPCTRL_ALL_IN_ONE
-                            if !admin.isPaired { await admin.connect() }
-                            #endif
                             await store.syncPreApprovals(c.id, admin: admin)
                             syncing = false
                         }

@@ -27,7 +27,7 @@ extension XCUIElement {
     }
 }
 
-class ActionHandler {
+class ActionHandler: RPCActionHandler {
     private let app: XCUIApplication
     private let fastHandler: FastActionHandler
 
@@ -667,6 +667,9 @@ class ActionHandler {
     }
 
     func dispatch(method: String, params: [String: JSONValue]?) -> ([String: JSONValue]?, JSONRPCError?) {
+        if method == "system_broadcast" {
+            return SystemBroadcastStarter.handle(params, foreground: { ForegroundApp.currentBundleID() }) { self.dispatch(method: $0, params: $1) }
+        }
         let cmd = ActionCommand(method: method, params: params)
         readFrame = nil
         // These gestures always end on CoreDevice or the fallback; `home`
@@ -1334,10 +1337,69 @@ class ActionHandler {
     /// The whole call — action plus settle — ends by this, under the 6s limit.
     private static let settleCallBudget = 4.3
 
+    /// `button{button, phase}` on the XCTest engine. XCUIDevice presses are
+    /// whole presses, so only phase "press" exists here; a client that wants
+    /// to follow a pointer checks the `button_phases` capability first.
+    private func hardwareButton(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let phase = (cmd.phase ?? "press").lowercased()
+        let name = (cmd.button ?? "").lowercased().replacingOccurrences(of: "-", with: "_")
+        guard phase == "press" else {
+            return (nil, JSONRPCError(
+                code: -32601,
+                message: "button phases down/up need the CoreDevice engine; send phase 'press' with a duration.",
+                data: ["outcome": .string("not_sent")]))
+        }
+        var cmd = cmd
+        switch name {
+        case "power": return powerButton(cmd)
+        case "mute", "ring_silent": return sendUsagePress(0x0B, usage: 0x2E, label: "Ring/Silent switch", cmd)
+        case "brightness_up": return sendUsagePress(0x0C, usage: 0x6F, label: "Brightness up", cmd)
+        case "brightness_down": return sendUsagePress(0x0C, usage: 0x70, label: "Brightness down", cmd)
+        case "action": return actionButton(cmd)
+        case "volume_up": cmd.direction = "up"; return volume(cmd)
+        case "volume_down": cmd.direction = "down"; return volume(cmd)
+        case "home": return dispatchInner(method: "home", cmd: cmd)
+        default:
+            return (nil, JSONRPCError(
+                code: -32602,
+                message: "button needs button: power, volume_up, volume_down, action, home, mute, brightness_up or brightness_down",
+                data: nil))
+        }
+    }
+
+    /// A whole press of one HID usage through XCDeviceEvent, which can only
+    /// send a down+up pair (no separate down or up), so the mute switch's
+    /// level phases are refused above. Not verified on hardware.
+    private func sendUsagePress(_ page: UInt32, usage: UInt32, label: String, _ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        #if targetEnvironment(simulator)
+        return (nil, JSONRPCError(code: -32603, message: "The Simulator has no hardware keys.", data: [
+            "outcome": .string("not_sent"), "retry_safe": .bool(true)]))
+        #else
+        let duration = min(max(cmd.duration ?? 0.1, 0.005), 5.0)
+        guard DeviceKeys.available() else {
+            return (nil, JSONRPCError(code: -32603, message: "\(label) is not available on this OS.", data: [
+                "outcome": .string("not_sent"), "retry_safe": .bool(true)]))
+        }
+        do {
+            try DeviceKeys.sendPage(page, usage: usage, duration: duration)
+        } catch {
+            return (nil, JSONRPCError(code: -32603, message: "\(label) press failed: \(error.localizedDescription)", data: [
+                "outcome": .string("not_sent"), "retry_safe": .bool(true)]))
+        }
+        return ([
+            "message": .string("Pressed \(label)"),
+            "duration": .double(duration),
+            "outcome": .string("applied"),
+        ], nil)
+        #endif
+    }
+
     private func dispatchInner(method: String, cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
         switch method {
         case "device_info":
             return deviceInfo()
+        case "ax_probe":
+            return axProbe(cmd)
         case "screenshot":
             return screenshot(cmd)
         case "tap":
@@ -1378,6 +1440,8 @@ class ActionHandler {
             return actionButton(cmd)
         case "volume":
             return volume(cmd)
+        case "button", "hw_button":
+            return hardwareButton(cmd)
         case "clipboard":
             return clipboard(cmd)
         case "keep_awake":
@@ -1707,6 +1771,8 @@ class ActionHandler {
         let result: [String: JSONValue] = [
             "device_name": .string(device.name),
             "model": .string(device.model),
+            "model_identifier": .string(Self.modelIdentifier),
+            "orientation": .string(Self.orientationName(XCUIDevice.shared.orientation)),
             "system_version": .string(device.systemVersion),
             // Server identity + capabilities — a client gets device info AND what
             // this server supports from a single device_info call (no /schema fetch
@@ -1771,13 +1837,49 @@ class ActionHandler {
         return (result, nil)
     }
 
+    private static var modelIdentifier: String {
+        var info = utsname()
+        uname(&info)
+        return withUnsafePointer(to: &info.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
+        }
+    }
+
+    private static func orientationName(_ orientation: UIDeviceOrientation) -> String {
+        switch orientation {
+        case .portraitUpsideDown: return "portraitUpsideDown"
+        case .landscapeLeft: return "landscapeLeft"
+        case .landscapeRight: return "landscapeRight"
+        default: return "portrait"
+        }
+    }
+
     /// The CoreDevice input path's state, for device_info and the /remote
     /// status line. Cheap enough to ask on every page load.
     private func coreDeviceStatus() -> [String: JSONValue] {
-        let s = CoreDeviceInput.shared.status()
-        var out: [String: JSONValue] = ["state": .string(s.state), "input": .string(s.input)]
-        if let reason = s.reason { out["reason"] = .string(reason) }
-        return out
+        CoreDeviceInput.shared.status().json
+    }
+
+    /// `ax_probe`: read the same tree Xcode's Device Hub gets from
+    /// remoteAXService. This is the no-XCTest path, so it is also the first
+    /// on-device check for the no-overlay engine.
+    private func axProbe(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {
+        let maxElements = max(1, min(cmd.maxElements ?? 600, 4000))
+        let budget = max(0.1, min(Double(cmd.budgetMS ?? 4000) / 1000, 15))
+        let start = nowMonotonic
+        guard let elements = CoreDeviceAX.shared.walk(maxElements: maxElements, budget: budget) else {
+            let reason = CoreDeviceInput.shared.status().reason ?? "tunnel or AX service unavailable"
+            return (nil, JSONRPCError(code: -32000,
+                                      message: "CoreDevice AX unavailable: \(reason)",
+                                      data: ["outcome": .string("not_sent")]))
+        }
+        let items = CoreDeviceAX.jsonElements(elements)
+        return ([
+            "source": .string("coredevice-ax"),
+            "count": .int(items.count),
+            "elements": .array(items),
+            "timing_ms": .int(Int((nowMonotonic - start) * 1000)),
+        ], nil)
     }
 
     private func screenshot(_ cmd: ActionCommand) -> ([String: JSONValue]?, JSONRPCError?) {

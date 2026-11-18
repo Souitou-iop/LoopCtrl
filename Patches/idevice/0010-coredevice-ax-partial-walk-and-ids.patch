@@ -1,0 +1,353 @@
+diff --git a/ffi/src/dvt/ax.rs b/ffi/src/dvt/ax.rs
+index e691531..55f5113 100644
+--- a/ffi/src/dvt/ax.rs
++++ b/ffi/src/dvt/ax.rs
+@@ -6,7 +6,7 @@ use crate::{
+ };
+ use idevice::{
+     IdeviceError,
+-    dvt::ax::{AxClient, AxElement},
++    dvt::ax::{AxClient, AxElement, AxWalk},
+ };
+ 
+ /// Opaque handle to an AX client.
+@@ -63,20 +63,15 @@ pub unsafe extern "C" fn ax_walk_rsd(
+         return ffi_err!(IdeviceError::FfiInvalidArg);
+     }
+     let res = run_sync_local(async {
+-        let budget = Duration::from_millis(budget_ms.max(100));
+-        let walk = unsafe { &mut (*handle).0 }.walk(max_elements.max(1), budget);
+-        // A single AXP request has its own 3s timeout, but a slow tree can
+-        // spend that per element and outlive the caller's RPC deadline. Bound
+-        // the whole walk so page_source cannot hold the UI queue hostage.
+-        match tokio::time::timeout(budget + Duration::from_millis(500), walk).await {
+-            Ok(result) => result,
+-            Err(_) => Err(IdeviceError::UnexpectedResponse(
+-                "remote accessibility: walk timed out".into(),
+-            )),
+-        }
++        unsafe { &mut (*handle).0 }
++            .walk(
++                max_elements.max(1),
++                Duration::from_millis(budget_ms.max(100)),
++            )
++            .await
+     });
+     match res {
+-        Ok(elements) => match serde_json::to_string(&json_elements(&elements)) {
++        Ok(walk) => match serde_json::to_string(&json_walk(&walk)) {
+             Ok(json) => {
+                 let c = std::ffi::CString::new(json).unwrap_or_default();
+                 unsafe { *out_json = c.into_raw() };
+@@ -104,19 +99,28 @@ pub unsafe extern "C" fn ax_free(handle: *mut AxHandle) {
+     }
+ }
+ 
+-fn json_elements(elements: &[AxElement]) -> serde_json::Value {
+-    let items = elements
++fn json_walk(walk: &AxWalk) -> serde_json::Value {
++    serde_json::json!({
++        "elements": json_elements(&walk.elements),
++        "truncated": walk.truncated.is_some(),
++        "reason": walk.truncated,
++    })
++}
++
++fn json_elements(elements: &[AxElement]) -> Vec<serde_json::Value> {
++    elements
+         .iter()
+         .map(|e| {
+             serde_json::json!({
+                 "pid": e.object.pid,
+-                "object_id": e.object.object_id,
++                // A string: ids use all 64 bits, more than a JSON number keeps.
++                "object_id": e.object.object_id.to_string(),
+                 "is_app": e.object.is_app,
+                 "parent": e.parent,
+                 "depth": e.depth,
+                 "type": e.element_type,
+                 "role": e.role,
+-                "traits": e.traits,
++                "traits": e.traits as i64,
+                 "label": e.label,
+                 "value": e.value,
+                 "identifier": e.identifier,
+@@ -137,6 +141,5 @@ fn json_elements(elements: &[AxElement]) -> serde_json::Value {
+                 "children": e.children_count,
+             })
+         })
+-        .collect::<Vec<_>>();
+-    serde_json::json!({ "elements": items })
++        .collect()
+ }
+diff --git a/idevice/src/services/dvt/ax.rs b/idevice/src/services/dvt/ax.rs
+index e59960d..3be1eaa 100644
+--- a/idevice/src/services/dvt/ax.rs
++++ b/idevice/src/services/dvt/ax.rs
+@@ -172,6 +172,13 @@ pub struct AxElement {
+     pub children: Vec<AxpObject>,
+ }
+ 
++/// What a walk read, and why it stopped early (`None` when it ran to the end).
++#[derive(Debug, Clone)]
++pub struct AxWalk {
++    pub elements: Vec<AxElement>,
++    pub truncated: Option<String>,
++}
++
+ struct AxpRequest {
+     request_type: i64,
+     attribute: i64,
+@@ -289,40 +296,76 @@ impl AxClient {
+         }
+     }
+ 
++    /// Walk the frontmost app and return what was read. Only a failure before
++    /// the first element (no frontmost app, root unreadable) is an error; a
++    /// deadline or a failing request later on ends the walk early and the
++    /// elements read so far come back with the reason in `truncated`.
+     pub async fn walk(
+         &mut self,
+         max_elements: usize,
+         budget: Duration,
+-    ) -> Result<Vec<AxElement>, IdeviceError> {
++    ) -> Result<AxWalk, IdeviceError> {
+         let app = self.frontmost_app().await?;
+         let mut stack = vec![(app, -1, 0i32)];
+         let mut out = Vec::new();
++        let mut truncated: Option<String> = None;
+         let deadline = std::time::Instant::now() + budget;
+         while let Some((object, parent, depth)) = stack.pop() {
+-            if out.len() >= max_elements
+-                || std::time::Instant::now() > deadline
+-                || depth > AXP_MAX_DEPTH as i32
+-            {
++            // An object id of 0 is not a real element (the response decoder
++            // yields it for an id it could not read); asking for it only costs
++            // a request.
++            if object.object_id == 0 && !object.is_app {
++                continue;
++            }
++            if depth > AXP_MAX_DEPTH as i32 {
++                truncated.get_or_insert_with(|| "max_depth".into());
++                continue;
++            }
++            if out.len() >= max_elements {
++                truncated = Some("max_elements".into());
++                break;
++            }
++            let left = deadline.saturating_duration_since(std::time::Instant::now());
++            if left.is_zero() {
++                truncated = Some("deadline".into());
+                 break;
+             }
+-            let resp = self
+-                .request(AxpRequest {
+-                    request_type: AXP_REQ_ATTRIBUTES,
+-                    attribute: 0,
+-                    object: Some(object),
+-                    params: Some(AxParam::Dict(vec![(
+-                        "attributes".into(),
+-                        AxParam::Array(AXP_WALK_ATTRS.iter().map(|n| AxParam::Int(*n)).collect()),
+-                    )])),
+-                })
+-                .await?;
++            // A request may not outlive the walk's budget by more than a
++            // moment, or one slow element would hold the caller far past it.
++            let timeout = AXP_REQUEST_TIMEOUT.min(left + Duration::from_millis(500));
++            let resp = match self
++                .request_within(
++                    AxpRequest {
++                        request_type: AXP_REQ_ATTRIBUTES,
++                        attribute: 0,
++                        object: Some(object),
++                        params: Some(AxParam::Dict(vec![(
++                            "attributes".into(),
++                            AxParam::Array(
++                                AXP_WALK_ATTRS.iter().map(|n| AxParam::Int(*n)).collect(),
++                            ),
++                        )])),
++                    },
++                    timeout,
++                )
++                .await
++            {
++                Ok(resp) => resp,
++                Err(e) if out.is_empty() => return Err(e),
++                Err(e) => {
++                    truncated = Some(format!("request_failed: {e}"));
++                    break;
++                }
++            };
+             let attrs = match resp.result {
+                 AxValue::Dict(d) => d,
+-                _ => {
++                _ if out.is_empty() => {
+                     return Err(IdeviceError::UnexpectedResponse(
+                         "remote accessibility: attributes without a dictionary".into(),
+                     ))
+                 }
++                // One element that answers with something else is skipped.
++                _ => continue,
+             };
+             let element = element_from(object, attrs, parent, depth);
+             let children = element.children.clone();
+@@ -332,10 +375,21 @@ impl AxClient {
+                 stack.push((child, index, depth + 1));
+             }
+         }
+-        Ok(out)
++        Ok(AxWalk {
++            elements: out,
++            truncated,
++        })
+     }
+ 
+     async fn request(&mut self, req: AxpRequest) -> Result<AxpResponse, IdeviceError> {
++        self.request_within(req, AXP_REQUEST_TIMEOUT).await
++    }
++
++    async fn request_within(
++        &mut self,
++        req: AxpRequest,
++        timeout: Duration,
++    ) -> Result<AxpResponse, IdeviceError> {
+         let archive = encode_request(&req)?;
+         self.client
+             .call_method(
+@@ -345,7 +399,7 @@ impl AxClient {
+                 false,
+             )
+             .await?;
+-        let deadline = tokio::time::Instant::now() + AXP_REQUEST_TIMEOUT;
++        let deadline = tokio::time::Instant::now() + timeout;
+         loop {
+             let resp = tokio::time::timeout_at(deadline, self.responses.recv())
+                 .await
+@@ -648,7 +702,13 @@ fn resolve(objects: &[Value], value: Value) -> Result<AxValue, IdeviceError> {
+     match value {
+         Value::String(s) if s == "$null" => Ok(AxValue::Null),
+         Value::Boolean(b) => Ok(AxValue::Bool(b)),
+-        Value::Integer(i) => Ok(AxValue::Int(i.as_signed().unwrap_or(0))),
++        // A 64-bit id with the high bit set is stored signed in an 8-byte
++        // plist integer and comes back negative; one wider than that arrives
++        // as an unsigned value. Neither is a zero.
++        Value::Integer(i) => Ok(match i.as_signed() {
++            Some(n) => AxValue::Int(n),
++            None => AxValue::UInt(i.as_unsigned().unwrap_or(0)),
++        }),
+         Value::Real(r) => Ok(AxValue::Real(r)),
+         Value::String(s) => Ok(AxValue::String(s)),
+         Value::Data(d) => Ok(AxValue::Data(d)),
+@@ -743,7 +803,9 @@ fn resolve_dict(objects: &[Value], d: Dictionary) -> Result<AxValue, IdeviceErro
+                 .unwrap_or(0) as i32,
+             object_id: match d.get("objectID") {
+                 Some(v) => match resolve(objects, v.clone())? {
+-                    AxValue::Int(n) if n >= 0 => n as u64,
++                    // Negative: the id's bit pattern, which `object_value`
++                    // writes back unchanged.
++                    AxValue::Int(n) => n as u64,
+                     AxValue::UInt(n) => n,
+                     _ => 0,
+                 },
+@@ -828,3 +890,80 @@ fn parse_point(s: &str) -> Result<(f64, f64), IdeviceError> {
+     }
+     Ok((nums[0], nums[1]))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn object_archive(id: Value) -> AxpObject {
++        let mut class = Dictionary::new();
++        class.insert("$classname".into(), Value::String("AXPTranslationObject".into()));
++        let mut d = Dictionary::new();
++        d.insert("$class".into(), Value::Uid(Uid::new(1)));
++        d.insert("objectID".into(), Value::Uid(Uid::new(2)));
++        d.insert("pid".into(), Value::Integer(77.into()));
++        let objects = vec![
++            Value::String("$null".into()),
++            Value::Dictionary(class),
++            id,
++            Value::Dictionary(d),
++        ];
++        match resolve(&objects, Value::Uid(Uid::new(3))).unwrap() {
++            AxValue::Object(o) => o,
++            other => panic!("not an object: {other:?}"),
++        }
++    }
++
++    #[test]
++    fn high_bit_object_id_keeps_its_bit_pattern() {
++        for id in [0x8000_0000_0000_0001u64, u64::MAX, 0x7fff_ffff_ffff_ffff, 42] {
++            // As the device sends it: an 8-byte signed integer.
++            let o = object_archive(Value::Integer((id as i64).into()));
++            assert_eq!(o.object_id, id);
++            // As an unsigned plist integer.
++            let o = object_archive(Value::Integer(id.into()));
++            assert_eq!(o.object_id, id);
++        }
++    }
++
++    #[test]
++    fn object_id_survives_the_request_encoding() {
++        let id = 0xfedc_ba98_7654_3210u64;
++        let archive = encode_request(&AxpRequest {
++            request_type: AXP_REQ_ATTRIBUTES,
++            attribute: 0,
++            object: Some(AxpObject {
++                pid: 5,
++                object_id: id,
++                is_app: false,
++            }),
++            params: None,
++        })
++        .unwrap();
++        // Read the archive back the way a response is read.
++        let Value::Dictionary(root) = Value::from_reader(std::io::Cursor::new(archive)).unwrap()
++        else {
++            panic!("not a dictionary");
++        };
++        let Some(Value::Array(objects)) = root.get("$objects") else {
++            panic!("no objects");
++        };
++        let found = objects.iter().any(|v| match v {
++            Value::Integer(i) => i.as_signed() == Some(id as i64),
++            _ => false,
++        });
++        assert!(found, "encoded id missing or altered");
++        let object = objects
++            .iter()
++            .find_map(|v| match v {
++                Value::Dictionary(d) if d.contains_key("objectID") => Some(d.clone()),
++                _ => None,
++            })
++            .unwrap();
++        let o = match resolve_dict(objects, object).unwrap() {
++            AxValue::Object(o) => o,
++            other => panic!("not an object: {other:?}"),
++        };
++        assert_eq!(o.object_id, id);
++    }
++}
+diff --git a/tools/src/ax.rs b/tools/src/ax.rs
+index f1cc268..c70c37d 100644
+--- a/tools/src/ax.rs
++++ b/tools/src/ax.rs
+@@ -27,10 +27,14 @@ pub async fn main(_arguments: &CollectedArguments, provider: Box<dyn IdeviceProv
+     let mut ax = AxClient::connect_rsd(&mut adapter, &mut handshake)
+         .await
+         .expect("no remoteAXService");
+-    let elements = ax
++    let walk = ax
+         .walk(400, Duration::from_secs(8))
+         .await
+         .expect("walk failed");
++    if let Some(reason) = &walk.truncated {
++        println!("truncated: {reason}");
++    }
++    let elements = walk.elements;
+     for (i, e) in elements.iter().enumerate() {
+         println!(
+             "{i:3} d={} pid={} id={} type={} role={} label={:?} value={:?} ident={:?} frame={:?}",

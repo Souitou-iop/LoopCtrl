@@ -2,7 +2,7 @@
 #
 # Re-sign an LoopCtrl .ipa with your own (paid) Apple Developer identity.
 #
-#   Scripts/sign-ipa.sh -i LoopCtrlUITests-Runner.ipa [-o out.ipa]
+#   Scripts/sign-ipa.sh -i LoopCtrl.ipa [-o out.ipa]
 #       [-t TEAMID]          team; default: $DEVELOPMENT_TEAM, then
 #                            Config/Local.xcconfig, then the Xcode project
 #       [-p PROFILE]         .mobileprovision path, profile UUID or profile name;
@@ -11,13 +11,13 @@
 #       [-s IDENTITY]        signing identity name or SHA-1; default: the
 #                            keychain identity whose certificate is in the profile
 #
-# Works for both packages (the runner and the LoopCtrl host app). macOS only — it
-# uses Apple's `codesign`.
+# Works with the single LoopCtrl package. macOS only — it uses Apple's
+# `codesign`.
 #
-# Why a script and not "any signing tool": the runner is an XCUITest host with a
-# nested test bundle, PlugIns/LoopCtrlUITests.xctest. That bundle needs its OWN
-# signature, applied before the app around it (inside out), and it must carry
-# the runner's bundle identifier. Most signing tools only recurse into
+# Why a script and not "any signing tool": the app carries the XCUITest bundle
+# in PlugIns/LoopCtrlUITests.xctest. That bundle needs its OWN signature,
+# applied before the app around it (inside out), and it must carry the host's
+# bundle identifier. Most signing tools only recurse into
 # .framework/.appex, so they leave the .xctest with the original signature: the
 # package installs fine and then crashes the moment it launches, because the
 # test bundle's signature belongs to a different team than the app loading it.
@@ -46,7 +46,7 @@ while getopts "i:s:p:o:t:h" opt; do
 done
 [[ -n "$IPA" ]] || usage
 [[ -f "$IPA" ]] || { echo "❌ No such ipa: $IPA" >&2; exit 1; }
-OUT="${OUT:-${IPA%.ipa}-signed.ipa}"
+OUT="${OUT:-${IPA%.*}-signed.ipa}"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 WORK="$(mktemp -d)"
@@ -69,7 +69,7 @@ if [[ -z "$TEAM" && -f "$REPO/Config/Local.xcconfig" ]]; then
     TEAM="$(awk -F' *= *' '$1 == "DEVELOPMENT_TEAM" { print $2; exit }' "$REPO/Config/Local.xcconfig")"
 fi
 if [[ -z "$TEAM" && -d "$REPO/LoopCtrl.xcodeproj" ]]; then
-    TEAM="$(xcodebuild -project "$REPO/LoopCtrl.xcodeproj" -target LoopCtrlUITests -showBuildSettings 2>/dev/null \
+    TEAM="$(xcodebuild -project "$REPO/LoopCtrl.xcodeproj" -target LoopCtrl -showBuildSettings 2>/dev/null \
             | awk '$1 == "DEVELOPMENT_TEAM" { print $3; exit }')"
 fi
 
@@ -92,7 +92,7 @@ covers() {   # appid team
 }
 
 # Prints "<score> <expiry> <path>" for a profile that can sign this package.
-# A test runner has to be debuggable (testmanagerd attaches to it), so a
+# The embedded test bundle has to be debuggable (testmanagerd attaches to it), so a
 # distribution profile — get-task-allow false — is never eligible.
 eligible() {   # path
     local plist="$WORK/candidate.plist"
@@ -211,7 +211,7 @@ sign() {
         echo "$out" >&2; return 1; }
 }
 
-# ── 1. The .xctest takes the runner's bundle id ───────────────────────────
+# ── 1. The .xctest takes the host's bundle id ────────────────────────────
 # Must happen BEFORE signing so the edited Info.plist is sealed by the
 # signature. It shares the host's id rather than extending it the way an
 # .appex does.

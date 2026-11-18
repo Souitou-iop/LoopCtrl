@@ -2,12 +2,12 @@ import Foundation
 
 /// Detects whether a Developer Disk Image is mounted on this device.
 ///
-/// This exists for the main app, not the runner. `LoopCtrlUITests-Runner` links
-/// XCTest.framework, which only exists once a DDI is mounted — so a runner that
-/// is executing has already proven the answer is yes, and a runner without a DDI
-/// dies in dyld before any code of ours runs. The main app has no such
-/// dependency: it launches fine either way, which is exactly why it's the one
-/// that has to tell the user whether the runner will start at all.
+/// This exists for the app. The embedded `LoopCtrlUITests.xctest` links
+/// XCTest.framework, which only exists once a DDI is mounted — so a test bundle
+/// that is executing has already proven the answer is yes, and one without a
+/// DDI dies in dyld before any code of ours runs. The app itself has no such
+/// dependency: it launches fine either way, which is exactly why it has to tell
+/// the user whether the server can start at all.
 ///
 /// Detection is a plain file-existence check. Two alternatives were rejected:
 /// weak-linking XCTest.framework pulls a developer-only framework into the

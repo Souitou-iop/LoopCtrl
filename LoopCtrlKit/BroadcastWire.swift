@@ -41,6 +41,7 @@ enum BroadcastWire {
         case frame = 3
         /// JSON `{"hidden": Bool}`: the screen went (or stopped being) black.
         case hidden = 4
+        // 5 and 6 carried microphone audio; retired, unknown kinds are dropped.
         // Runner → extension
         /// JSON `[Lane]`: every lane, whenever any of them changes.
         case lanes = 10
@@ -119,6 +120,7 @@ enum BroadcastWire {
         let micros = b[5..<13].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
         return (lane, b[4] & 1 == 1, micros, payload.dropFirst(13))
     }
+
 
     /// Splits whole messages off the front of `buffer`.
     struct Reader {

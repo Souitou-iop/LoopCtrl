@@ -22,8 +22,8 @@ enum DDIError: LocalizedError {
         case .tunnelDown:
             let app = TunnelApp.selected.displayName
             return "The tunnel to this device's debug service isn't up. Connect \(app) "
-                 + "(LocalDevVPN doesn't survive a reboot; Shadowrocket needs “Include Route "
-                 + "10.7.0.1/32” on), then mount again."
+                 + "(LocalDevVPN doesn't survive a reboot; a proxy app must route 10.7.0.1/32 "
+                 + "back to this device — see the hint under the tunnel app), then mount again."
         case .localNetworkDenied:
             return "iOS blocked the connection to the tunnel: Local Network access is off for LoopCtrl. "
                  + "Turn it on in Settings → Privacy & Security → Local Network (or Settings → LoopCtrl), then mount again."

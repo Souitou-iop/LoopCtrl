@@ -1,0 +1,133 @@
+diff --git a/ffi/src/core_device/app_service.rs b/ffi/src/core_device/app_service.rs
+index 1d77412..c41acd8 100644
+--- a/ffi/src/core_device/app_service.rs
++++ b/ffi/src/core_device/app_service.rs
+@@ -3,7 +3,9 @@
+ use std::ffi::{CStr, CString, c_char};
+ use std::os::raw::c_int;
+ use std::ptr::{self, null_mut};
++use std::time::Duration;
+ 
++use futures::TryStreamExt;
+ use idevice::core_device::AppServiceClient;
+ use idevice::{IdeviceError, ReadWrite};
+ 
+@@ -87,7 +89,17 @@ pub unsafe extern "C" fn app_service_connect_rsd(
+             let provider_ref = unsafe { &mut (*provider).0 };
+             let handshake_ref = unsafe { &mut (*handshake).0 };
+ 
+-            AppServiceClient::connect_rsd(provider_ref, handshake_ref).await
++            match tokio::time::timeout(
++                Duration::from_secs(3),
++                AppServiceClient::connect_rsd(provider_ref, handshake_ref),
++            )
++            .await
++            {
++                Ok(result) => result,
++                Err(_) => Err(IdeviceError::UnexpectedResponse(
++                    "appservice connect timed out".into(),
++                )),
++            }
+         });
+ 
+     match res {
+@@ -179,15 +191,28 @@ pub unsafe extern "C" fn app_service_list_apps(
+ 
+     let client = unsafe { &mut (*handle).0 };
+     let res = run_sync(async move {
+-        client
+-            .list_apps(
+-                app_clips != 0,
+-                removable_apps != 0,
+-                hidden_apps != 0,
+-                internal_apps != 0,
+-                default_apps != 0,
+-            )
+-            .await
++        // iOS 27 advertises `streamapplist`; the plain `listapps` feature can
++        // accept the request and then never answer. The idevice CLI uses the
++        // streaming feature for the same reason.
++        match tokio::time::timeout(
++            Duration::from_secs(8),
++            client
++                .stream_apps(
++                    app_clips != 0,
++                    removable_apps != 0,
++                    hidden_apps != 0,
++                    internal_apps != 0,
++                    default_apps != 0,
++                )
++                .try_collect::<Vec<_>>(),
++        )
++        .await
++        {
++            Ok(result) => result,
++            Err(_) => Err(IdeviceError::UnexpectedResponse(
++                "appservice stream list timed out".into(),
++            )),
++        }
+     });
+ 
+     match res {
+@@ -340,8 +365,9 @@ pub unsafe extern "C" fn app_service_launch_app(
+ 
+     let client = unsafe { &mut (*handle).0 };
+     let res = run_sync(async move {
+-        client
+-            .launch_application(
++        match tokio::time::timeout(
++            Duration::from_secs(8),
++            client.launch_application(
+                 bundle_id_str,
+                 &args,
+                 kill_existing != 0,
+@@ -349,8 +375,15 @@ pub unsafe extern "C" fn app_service_launch_app(
+                 None, // environment
+                 None, // platform_options
+                 stdio_uuid,
+-            )
+-            .await
++            ),
++        )
++        .await
++        {
++            Ok(result) => result,
++            Err(_) => Err(IdeviceError::UnexpectedResponse(
++                "appservice launch timed out".into(),
++            )),
++        }
+     });
+ 
+     match res {
+@@ -422,7 +455,14 @@ pub unsafe extern "C" fn app_service_list_processes(
+     }
+ 
+     let client = unsafe { &mut (*handle).0 };
+-    let res = run_sync(async move { client.list_processes().await });
++    let res = run_sync(async move {
++        match tokio::time::timeout(Duration::from_secs(5), client.list_processes()).await {
++            Ok(result) => result,
++            Err(_) => Err(IdeviceError::UnexpectedResponse(
++                "appservice process list timed out".into(),
++            )),
++        }
++    });
+ 
+     match res {
+         Ok(process_list) => {
+@@ -538,7 +578,14 @@ pub unsafe extern "C" fn app_service_send_signal(
+     }
+ 
+     let client = unsafe { &mut (*handle).0 };
+-    let res = run_sync(async move { client.send_signal(pid, signal).await });
++    let res = run_sync(async move {
++        match tokio::time::timeout(Duration::from_secs(5), client.send_signal(pid, signal)).await {
++            Ok(result) => result,
++            Err(_) => Err(IdeviceError::UnexpectedResponse(
++                "appservice signal timed out".into(),
++            )),
++        }
++    });
+ 
+     match res {
+         Ok(signal_response) => {

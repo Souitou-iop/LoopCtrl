@@ -166,13 +166,13 @@ mod tests {
             store.read("00008030-001C1D2E0A68802E").as_deref(),
             Some(&b"new"[..])
         );
-        store.save("00008150-000878A02699401C", b"other").unwrap();
+        store.save("00008150-0000000000000000", b"other").unwrap();
         store.buid();
         assert_eq!(
             store.list(),
-            ["00008030-001C1D2E0A68802E", "00008150-000878A02699401C"]
+            ["00008030-001C1D2E0A68802E", "00008150-0000000000000000"]
         );
-        store.delete("00008150-000878A02699401C").unwrap();
+        store.delete("00008150-0000000000000000").unwrap();
         store.delete("00008030-001C1D2E0A68802E").unwrap();
         store.delete("00008030-001C1D2E0A68802E").unwrap();
         assert!(store.list().is_empty());

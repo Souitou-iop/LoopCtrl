@@ -185,7 +185,8 @@ It is gated three ways, so existing direct/LAN/Tailnet behaviour is unchanged:
 
 1. Nothing constructs it unless the host calls `AppState.startRelayIfConfigured()`.
 2. That method requires a base URL and token (and optionally a pinned device id)
-   and only runs when the in-process runner is the server (`LOOPCTRL_ALL_IN_ONE`).
+   and only runs when the in-process runner is the server (the current
+   single-target build always embeds it).
 3. The enrollment token is compiled into the app only in `DEBUG`
    (`@AppStorage("relayEnrollmentToken")`); Release builds never read one.
 

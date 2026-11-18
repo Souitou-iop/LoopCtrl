@@ -12,9 +12,20 @@ import UIKit
 ///    own tunnel loops 10.7.0.1 back to this device, so the user keeps their
 ///    proxy instead of swapping VPNs. `shadowrocket://connect` starts it, but it
 ///    does not return here on its own.
+///  * Surge (5.23+) — `tun-included-routes` takes 10.7.0.1/32 into its tunnel
+///    and `[IP Rewrite] 10.7.0.1 = reflect` sends it back (Surge manual, IP
+///    Rewrite, "On-Device Developer Services"); `surge:///start` starts it.
+///  * Loon (Build 1007+) — `include-tun = 10.7.0.1/32` plus an IP Rewrite
+///    `reflect` in a plugin; `loon://on` starts it (Loon docs, Scheme).
+///
+/// Only apps whose own documentation covers both a start URL and a way to
+/// reflect 10.7.0.1 are listed. Other proxies work too when configured that
+/// way; they are simply not launched from here.
 enum TunnelApp: String, CaseIterable, Identifiable {
     case localDevVPN
     case shadowrocket
+    case surge
+    case loon
 
     var id: String { rawValue }
 
@@ -29,6 +40,8 @@ enum TunnelApp: String, CaseIterable, Identifiable {
         switch self {
         case .localDevVPN: return "LocalDevVPN"
         case .shadowrocket: return "Shadowrocket"
+        case .surge: return "Surge"
+        case .loon: return "Loon"
         }
     }
 
@@ -39,14 +52,19 @@ enum TunnelApp: String, CaseIterable, Identifiable {
         switch self {
         case .localDevVPN: return URL(string: "localdevvpn://")!
         case .shadowrocket: return URL(string: "shadowrocket://")!
+        case .surge: return URL(string: "surge://")!
+        case .loon: return URL(string: "loon://")!
         }
     }
 
-    /// Starts the tunnel. LocalDevVPN then returns to `loopctrl-app://`.
+    /// Starts the tunnel. LocalDevVPN then returns to `loopctrl-app://`; the
+    /// others stay in front.
     var connectURL: URL {
         switch self {
         case .localDevVPN: return URL(string: "localdevvpn://enable?scheme=loopctrl-app")!
         case .shadowrocket: return URL(string: "shadowrocket://connect")!
+        case .surge: return URL(string: "surge:///start")!
+        case .loon: return URL(string: "loon://on")!
         }
     }
 
@@ -54,6 +72,19 @@ enum TunnelApp: String, CaseIterable, Identifiable {
         switch self {
         case .localDevVPN: return URL(string: "https://apps.apple.com/app/localdevvpn/id6755608044")!
         case .shadowrocket: return URL(string: "https://apps.apple.com/app/shadowrocket/id932747118")!
+        case .surge: return URL(string: "https://apps.apple.com/app/surge-5/id1442620678")!
+        case .loon: return URL(string: "https://apps.apple.com/app/loon/id1373567447")!
+        }
+    }
+
+    /// What the app needs so 10.7.0.1 comes back to this device; nil for
+    /// LocalDevVPN, which does only that.
+    var routeHint: L10n.Key? {
+        switch self {
+        case .localDevVPN: return nil
+        case .shadowrocket: return .shadowrocketRouteHint
+        case .surge: return .surgeRouteHint
+        case .loon: return .loonRouteHint
         }
     }
 

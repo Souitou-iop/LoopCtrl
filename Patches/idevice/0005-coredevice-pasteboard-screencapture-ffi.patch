@@ -1,0 +1,206 @@
+diff --git a/ffi/src/core_device/mod.rs b/ffi/src/core_device/mod.rs
+index 21c4ed0..e03978a 100644
+--- a/ffi/src/core_device/mod.rs
++++ b/ffi/src/core_device/mod.rs
+@@ -7,3 +7,5 @@ pub mod display_stream;
+ pub mod file_service;
+ pub mod hid;
+ pub mod icon_service;
++pub mod pasteboard;
++pub mod screencapture;
+diff --git a/ffi/src/core_device/pasteboard.rs b/ffi/src/core_device/pasteboard.rs
+new file mode 100644
+index 0000000..907b5a7
+--- /dev/null
++++ b/ffi/src/core_device/pasteboard.rs
+@@ -0,0 +1,99 @@
++use std::{
++    ffi::{CStr, CString, c_char},
++    ptr::null_mut,
++};
++
++use crate::{
++    IdeviceFfiError, core_device_proxy::AdapterHandle, ffi_err, rsd::RsdHandshakeHandle,
++    run_sync_local,
++};
++use idevice::{
++    ReadWrite, RsdService,
++    core_device::{GENERAL_PASTEBOARD, PasteboardServiceClient},
++};
++
++pub struct PasteboardHandle(pub PasteboardServiceClient<Box<dyn ReadWrite>>);
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn pasteboard_connect_rsd(
++    adapter: *mut AdapterHandle,
++    handshake: *mut RsdHandshakeHandle,
++    handle: *mut *mut PasteboardHandle,
++) -> *mut IdeviceFfiError {
++    if adapter.is_null() || handshake.is_null() || handle.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let res = run_sync_local(async {
++        let adapter_ref = unsafe { &mut (*adapter).0 };
++        let handshake_ref = unsafe { &mut (*handshake).0 };
++        PasteboardServiceClient::connect_rsd(adapter_ref, handshake_ref).await
++    });
++    match res {
++        Ok(client) => {
++            unsafe { *handle = Box::into_raw(Box::new(PasteboardHandle(client))) };
++            null_mut()
++        }
++        Err(e) => ffi_err!(e),
++    }
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn pasteboard_get_text_rsd(
++    handle: *mut PasteboardHandle,
++    out: *mut *mut c_char,
++) -> *mut IdeviceFfiError {
++    if handle.is_null() || out.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let res = run_sync_local(async {
++        unsafe { &mut (*handle).0 }
++            .get(GENERAL_PASTEBOARD)
++            .await
++            .map(|snapshot| snapshot.text().unwrap_or_default())
++    });
++    match res {
++        Ok(text) => {
++            let c = CString::new(text).unwrap_or_default();
++            unsafe { *out = c.into_raw() };
++            null_mut()
++        }
++        Err(e) => ffi_err!(e),
++    }
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn pasteboard_set_text_rsd(
++    handle: *mut PasteboardHandle,
++    text: *const c_char,
++) -> *mut IdeviceFfiError {
++    if handle.is_null() || text.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let text = match unsafe { CStr::from_ptr(text) }.to_str() {
++        Ok(s) => s.to_owned(),
++        Err(_) => return ffi_err!(IdeviceError::FfiInvalidArg),
++    };
++    let res = run_sync_local(async {
++        unsafe { &mut (*handle).0 }
++            .set_text(&text, GENERAL_PASTEBOARD)
++            .await
++    });
++    match res {
++        Ok(()) => null_mut(),
++        Err(e) => ffi_err!(e),
++    }
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn pasteboard_free_string(s: *mut c_char) {
++    if !s.is_null() {
++        drop(unsafe { CString::from_raw(s) });
++    }
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn pasteboard_free(handle: *mut PasteboardHandle) {
++    if !handle.is_null() {
++        drop(unsafe { Box::from_raw(handle) });
++    }
++}
+diff --git a/ffi/src/core_device/screencapture.rs b/ffi/src/core_device/screencapture.rs
+new file mode 100644
+index 0000000..ec87e3d
+--- /dev/null
++++ b/ffi/src/core_device/screencapture.rs
+@@ -0,0 +1,85 @@
++use std::{ptr::null_mut, slice};
++
++use crate::{
++    IdeviceFfiError, core_device_proxy::AdapterHandle, ffi_err, rsd::RsdHandshakeHandle,
++    run_sync_local,
++};
++use idevice::{
++    ReadWrite, RsdService,
++    core_device::{ImageFormat, ScreenCaptureServiceClient},
++};
++
++pub struct ScreenCaptureHandle(pub ScreenCaptureServiceClient<Box<dyn ReadWrite>>);
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn screencapture_connect_rsd(
++    adapter: *mut AdapterHandle,
++    handshake: *mut RsdHandshakeHandle,
++    handle: *mut *mut ScreenCaptureHandle,
++) -> *mut IdeviceFfiError {
++    if adapter.is_null() || handshake.is_null() || handle.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let res = run_sync_local(async {
++        let adapter_ref = unsafe { &mut (*adapter).0 };
++        let handshake_ref = unsafe { &mut (*handshake).0 };
++        ScreenCaptureServiceClient::connect_rsd(adapter_ref, handshake_ref).await
++    });
++    match res {
++        Ok(client) => {
++            unsafe { *handle = Box::into_raw(Box::new(ScreenCaptureHandle(client))) };
++            null_mut()
++        }
++        Err(e) => ffi_err!(e),
++    }
++}
++
++/// `format`: 0 = PNG, 1 = JPEG.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn screencapture_take_rsd(
++    handle: *mut ScreenCaptureHandle,
++    format: i32,
++    out_data: *mut *mut u8,
++    out_len: *mut usize,
++) -> *mut IdeviceFfiError {
++    if handle.is_null() || out_data.is_null() || out_len.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let image_format = match format {
++        0 => ImageFormat::Png,
++        1 => ImageFormat::Jpeg,
++        _ => return ffi_err!(IdeviceError::FfiInvalidArg),
++    };
++    let res = run_sync_local(async {
++        unsafe { &mut (*handle).0 }
++            .take_screenshot(None, image_format)
++            .await
++    });
++    match res {
++        Ok(bytes) => {
++            let boxed = bytes.into_boxed_slice();
++            let len = boxed.len();
++            let ptr = Box::into_raw(boxed) as *mut u8;
++            unsafe {
++                *out_data = ptr;
++                *out_len = len;
++            }
++            null_mut()
++        }
++        Err(e) => ffi_err!(e),
++    }
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn screencapture_free_bytes(data: *mut u8, len: usize) {
++    if !data.is_null() && len > 0 {
++        drop(unsafe { Box::from_raw(slice::from_raw_parts_mut(data, len)) });
++    }
++}
++
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn screencapture_free(handle: *mut ScreenCaptureHandle) {
++    if !handle.is_null() {
++        drop(unsafe { Box::from_raw(handle) });
++    }
++}

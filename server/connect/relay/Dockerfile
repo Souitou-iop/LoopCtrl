@@ -12,9 +12,13 @@ FROM gcr.io/distroless/static-debian12:nonroot
 LABEL org.opencontainers.image.title="loopctrl-relay" \
       org.opencontainers.image.description="LoopCtrl relay: invite enrollment and a reverse tunnel that gives each phone a public address" \
       org.opencontainers.image.source="https://github.com/Souitou-iop/LoopCtrl" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="Apache-2.0 AND BSD-3-Clause AND ISC"
 
 COPY --from=build /loopctrl-relay /loopctrl-relay
+# The static binary carries the Go runtime; keep its BSD-3-Clause license.
+COPY --from=build /usr/local/go/LICENSE /GO-LICENSE
+COPY LICENSE /LICENSE
+COPY THIRD_PARTY_NOTICES.md /THIRD_PARTY_NOTICES.md
 ENV LOOPCTRL_RELAY_LISTEN=0.0.0.0:8787 \
     LOOPCTRL_RELAY_STATE_FILE=/data/state.json
 VOLUME ["/data"]

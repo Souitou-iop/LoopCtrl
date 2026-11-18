@@ -155,12 +155,16 @@ final class RemoteServiceStore: ObservableObject {
 
         func fail(_ error: RemoteServiceError) -> RemoteServiceError {
             RemoteDeviceKeyStore.delete(connectionID: id)
+            RemoteAccessToken.delete(connectionID: id)
             update(id, .fail(error))
             return error
         }
 
         // 1. The long-lived credential, made here and kept in the Keychain.
         let key = RemoteDeviceKeyStore.create(connectionID: id)
+        if let accessID = invite.accessClientID, let accessSecret = invite.accessClientSecret {
+            RemoteAccessToken.save(id: accessID, secret: accessSecret, connectionID: id)
+        }
         try? await Task.sleep(nanoseconds: 200_000_000)
 
         // 2. Spend the one-time code.
@@ -282,8 +286,11 @@ final class RemoteServiceStore: ObservableObject {
                 for (c, key) in notices {
                     group.addTask { try? await client.unbind(c, deviceKey: key) }
                 }
+                // The Access token goes only now: the unbind call above sends it.
+                // (After the group: a connection with no key still loses its token.)
                 group.addTask { @MainActor in await self.flushPendingRevocations(admin: admin) }
             }
+            for c in gone { RemoteAccessToken.delete(connectionID: c.id) }
         }
     }
 

@@ -9,7 +9,7 @@ extension L10n {
         case operating, operatingSince, latency, viaRelay
         // Add sheet
         case addTitle, pasteInvite, pasteFooter, scanQR, scanQRDetail, pickPhoto, pickPhotoDetail
-        case manualEntry, serverAddress, connectionCode, continueButton, manualFooter
+        case manualEntry, serverAddress, connectionCode, continueButton, manualFooter, accessClientID, accessClientSecret
         case noQRInPhoto, cameraUnavailable, scanHint, demoSection, demoWithOperators, demoTextForm, mockScenario
         // Confirm
         case confirmTitle, httpsLock, pinnedLock, insecureDebug, providedByServer, operatorsSection
@@ -30,7 +30,7 @@ extension L10n {
         // Errors
         case errInvalidCode, errExpiredCode, errCredential, errMismatch, errTLS, errPin, errUnreachable, errServerClosed, errResponse
         case parseNotInvite, parseVersion, parseMissingServer, parseInvalidServer, parseInsecure
-        case parseMissingCode, parseInvalidCode, parseInvalidOperator, parseInvalidPin, parseExpired
+        case parseMissingCode, parseInvalidCode, parseInvalidOperator, parseInvalidPin, parseInvalidAccessToken, parseExpired
         // Log
         case logEnrolled, logConnected, logReconnected, logDisconnected, logOperatorStarted, logOperatorEnded
         // Mock data
@@ -81,6 +81,9 @@ extension L10n {
         .manualEntry: [.en: "Enter Manually", .zhHans: "手动输入", .zhHant: "手動輸入"],
         .serverAddress: [.en: "Server address", .zhHans: "服务器地址", .zhHant: "伺服器位址"],
         .connectionCode: [.en: "Connection code", .zhHans: "连接码", .zhHant: "連線碼"],
+        .accessClientID: [.en: "Cloudflare Access client ID (optional)", .zhHans: "Cloudflare Access 客户端 ID（可选）", .zhHant: "Cloudflare Access 用戶端 ID（選填）"],
+        .accessClientSecret: [.en: "Cloudflare Access client secret", .zhHans: "Cloudflare Access 客户端密钥", .zhHant: "Cloudflare Access 用戶端密鑰"],
+        .parseInvalidAccessToken: [.en: "The Cloudflare Access client ID and secret must both be filled in, with no spaces.", .zhHans: "Cloudflare Access 客户端 ID 和密钥需要同时填写，且不含空格。", .zhHant: "Cloudflare Access 用戶端 ID 與密鑰需要同時填寫，且不含空格。"],
         .continueButton: [.en: "Continue", .zhHans: "继续", .zhHant: "繼續"],
         .manualFooter: [.en: "Without a link the app can't check the operators for you: compare their fingerprints on the next screen.",
                         .zhHans: "手动输入时 App 无法替你核对操作员，下一步请自行核对操作员指纹。",
@@ -265,6 +268,7 @@ enum RemoteServiceText {
         case .invalidCode: return L10n.rs(.parseInvalidCode)
         case .invalidOperator: return L10n.rs(.parseInvalidOperator)
         case .invalidPin: return L10n.rs(.parseInvalidPin)
+        case .invalidAccessToken: return L10n.rs(.parseInvalidAccessToken)
         case .expired: return L10n.rs(.parseExpired)
         }
     }

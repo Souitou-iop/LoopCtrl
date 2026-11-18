@@ -229,7 +229,7 @@ static void swizzled_setDelegate(id self, SEL _cmd, id<UIApplicationDelegate> de
     sEarlyLogs = [NSMutableArray array];
     sEarlyLock = [[NSLock alloc] init];
 
-    // All-in-one build (LoopCtrlApp/Runner/InProcessRunner.swift): this bundle was
+    // In-process (LoopCtrlApp/Runner/InProcessRunner.swift): this bundle was
     // loaded into the running LoopCtrl app, long after launch. There is no
     // _XCTRunnerAppDelegate to hook, the app's own delegate must be left alone,
     // and suspending would throw the user out of the screen they just tapped
@@ -533,7 +533,7 @@ static BOOL sInstalled = NO;
 + (void)markTestStarted {
     sTestStarted = YES;
     earlyLog(@"✅ testStartServer began — bootstrap OK");
-    // All-in-one: InProcessRunner holds a background task across the
+    // InProcessRunner holds a background task across the
     // bootstrap and lets it go on this (it observes the name, as a string —
     // the app does not link this bundle).
     [[NSNotificationCenter defaultCenter] postNotificationName:self.testStartedNotification object:nil];
@@ -572,7 +572,7 @@ static BOOL sInstalled = NO;
     return getenv("LOOPCTRL_IN_PROCESS") != NULL;
 }
 
-/// The host app's entry for loopctrl:// URLs in the all-in-one build, found by
+/// The host app's entry for loopctrl:// URLs in this app, found by
 /// name (NSClassFromString) since the app does not link this bundle. The
 /// notification wakes the test to drain it now; its 2s safety timer is the
 /// backstop.

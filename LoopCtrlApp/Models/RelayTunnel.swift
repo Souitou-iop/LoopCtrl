@@ -46,7 +46,8 @@ final class RelayChannel {
         self.connection = connection
         self.key = key
         self.emit = emit
-        self.api = RelayHTTP(base: connection.serverURL, pin: connection.spkiPin)
+        self.api = RelayHTTP(base: connection.serverURL, pin: connection.spkiPin,
+                             accessHeaders: RemoteAccessToken.headers(connectionID: connection.id))
     }
 
     func run() async {

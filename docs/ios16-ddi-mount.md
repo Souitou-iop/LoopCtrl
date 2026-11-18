@@ -33,7 +33,7 @@ iOS 16 上 `PairingFileStore` 接受 lockdown 记录。idevice 的 `PairingFile`
 ## 已验证 / 未验证
 
 已验证：
-- `LoopCtrlAllInOne` scheme 可以编译通过（generic iOS，Debug，不签名）。
+- `LoopCtrl` scheme 可以编译通过（generic iOS，Debug，不签名）。
 - 镜像地址可以访问（16.4 的 `.signature` 返回 HTTP 200）；16.0–16.7 的目录都存在。
 - 对照 idevice v0.1.68 源码确认了上面这些 FFI 调用的行为。
 

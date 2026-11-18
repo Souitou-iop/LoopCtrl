@@ -72,14 +72,14 @@ enum L10n {
         case ddiReadyFooter
         case serverSectionTitle, statusLabel, addressLabel, checking, running, stopped
         case startServer, stopServerButton, serverLabel, protocolLabel, methodsLabel, capabilitiesLabel
-        case serverRunningFooter, mountFirstFooter, startOpensRunnerFooter
+        case serverRunningFooter, mountFirstFooter
         case deviceSection, modelLabel, systemLabel, screenLabel, nameLabel
         case aboutSection, versionLabel, logsLabel, logsFooter
         case alternativeSection, alternativeFooter
         case mountTitle, doneButton, prerequisiteHeader
         case startLocalDevVPN, tunnelUpDetail, vpnInstalledDetail, vpnMissingDetail
         case openVPNAndConnect, getVPNFromAppStore, tunnelDetectedFooter, cannotStartVPNFooter
-        case tunnelAppLabel, shadowrocketRouteHint, tunnelNotDeviceDetail
+        case tunnelAppLabel, shadowrocketRouteHint, surgeRouteHint, loonRouteHint, tunnelNotDeviceDetail
         case importPairingFile, choosePairingFile, replacePairingFile, removePairingFile
         case pairingHint, pairingImported, pairingReceivedTitle, pairingReceivedBody, pairingRejectedTitle
         case pairOnDevice, pairOnDeviceHint, pairWaitingSteps, pairEnterPin, pairStop, pairOrImport
@@ -92,10 +92,9 @@ enum L10n {
         case wifiRequired, wifiConnected, wifiMissing, wifiFooter, notOnWiFi
         case mountIntro, uploadingImage
         case authorizedClients, runnerLogs, appLogsSection, runnerSection
-        case connectRunnerTitle, connectRunnerBody, connectButton, waitingApproval
-        case runnerNotRunningHint, keyRejectedHint, pairDeniedHint, retryInSeconds
-        case thisApp, revokeButton, revokeOthers, revokeConfirmTitle, revokeConfirmBody
-        case revokeOthersConfirm, disconnectThisApp, disconnectConfirmBody
+        case runnerNotRunningHint
+        case revokeButton, revokeOthers, revokeConfirmTitle, revokeConfirmBody
+        case revokeOthersConfirm
         case noClients, pairedAt, lastActive, clientsFooter
         case liveLabel, pausedLabel, filterPlaceholder, noLogLines, copyButton, runnerLogsCaption, cancelButton
         case viaLocal, viaLAN, viaNearby, viaVPN, viaTailnet, viaCellular, viaOther
@@ -234,10 +233,6 @@ enum L10n {
         .mountFirstFooter: [.en: "Mount the Developer Disk Image first — without it the runner can't launch.",
                             .zhHans: "请先挂载开发者磁盘镜像——没有它 runner 无法启动。",
                             .zhHant: "請先掛載開發者磁碟映像——沒有它 runner 無法啟動。"],
-        .startOpensRunnerFooter: [.en: "The server runs inside the automation runner. Starting it opens that app.",
-                                  .zhHans: "服务运行在自动化 runner 里。启动会打开那个 App。",
-                                  .zhHant: "服務執行在自動化 runner 裡。啟動會開啟那個 App。"],
-
         .deviceSection: [.en: "Device", .zhHans: "设备", .zhHant: "裝置"],
         .modelLabel: [.en: "Model", .zhHans: "型号", .zhHant: "型號"],
         .systemLabel: [.en: "System", .zhHans: "系统", .zhHant: "系統"],
@@ -275,6 +270,12 @@ enum L10n {
         .shadowrocketRouteHint: [.en: "In Shadowrocket, turn on Settings › Other › “Include Route 10.7.0.1/32”. Your proxy stays on; no VPN switching. Shadowrocket doesn't return here by itself — switch back after connecting. Use Wi-Fi: on cellular this route is unreliable.",
                                  .zhHans: "在 Shadowrocket 的 设置 › 其它 中打开“包含路由 10.7.0.1/32”。代理照常使用，不用切换 VPN。Shadowrocket 连接后不会自动跳回，请手动切回 LoopCtrl。请使用 Wi-Fi，蜂窝网络下这条路由不稳定。",
                                  .zhHant: "在 Shadowrocket 的 設定 › 其他 中打開「包含路由 10.7.0.1/32」。代理照常使用，不用切換 VPN。Shadowrocket 連線後不會自動跳回，請手動切回 LoopCtrl。請使用 Wi-Fi，行動網路下這條路由不穩定。"],
+        .surgeRouteHint: [.en: "Surge 5.23 or later. Add a module with [General] ipv6-vif = disabled, tun-included-routes = %INSERT% 10.7.0.1/32 and [IP Rewrite] 10.7.0.1 = reflect. Your proxy stays on. Surge doesn't return here by itself — switch back after starting. Use Wi-Fi: on cellular this route is unreliable.",
+                          .zhHans: "需要 Surge 5.23 及以上。添加模块：[General] ipv6-vif = disabled、tun-included-routes = %INSERT% 10.7.0.1/32，[IP Rewrite] 10.7.0.1 = reflect。代理照常使用。Surge 启动后不会自动跳回，请手动切回 LoopCtrl。请使用 Wi-Fi，蜂窝网络下这条路由不稳定。",
+                          .zhHant: "需要 Surge 5.23 以上。加入模組：[General] ipv6-vif = disabled、tun-included-routes = %INSERT% 10.7.0.1/32，[IP Rewrite] 10.7.0.1 = reflect。代理照常使用。Surge 啟動後不會自動跳回，請手動切回 LoopCtrl。請使用 Wi-Fi，行動網路下這條路由不穩定。"],
+        .loonRouteHint: [.en: "Loon Build 1007 or later. Set [General] ipv6-vif = off and include-tun = 10.7.0.1/32, and enable a plugin whose [IP Rewrite] says 10.7.0.1 = reflect. Your proxy stays on. Loon doesn't return here by itself — switch back after starting. Use Wi-Fi: on cellular this route is unreliable.",
+                         .zhHans: "需要 Loon Build 1007 及以上。设置 [General] ipv6-vif = off、include-tun = 10.7.0.1/32，并启用一个在 [IP Rewrite] 中声明 10.7.0.1 = reflect 的插件。代理照常使用。Loon 启动后不会自动跳回，请手动切回 LoopCtrl。请使用 Wi-Fi，蜂窝网络下这条路由不稳定。",
+                         .zhHant: "需要 Loon Build 1007 以上。設定 [General] ipv6-vif = off、include-tun = 10.7.0.1/32，並啟用一個在 [IP Rewrite] 中宣告 10.7.0.1 = reflect 的外掛。代理照常使用。Loon 啟動後不會自動跳回，請手動切回 LoopCtrl。請使用 Wi-Fi，行動網路下這條路由不穩定。"],
         .tunnelNotDeviceDetail: [.en: "Something answered at 10.7.0.1, but not this device's debug service — usually a proxy capturing the address without routing it back. In Shadowrocket, turn on “Include Route 10.7.0.1/32”.",
                                  .zhHans: "10.7.0.1 有应答，但不是本机调试服务——通常是代理接管了这个地址却没把它路由回本机。如用 Shadowrocket，请打开“包含路由 10.7.0.1/32”。",
                                  .zhHant: "10.7.0.1 有回應，但不是本機除錯服務——通常是代理接管了這個位址卻沒把它路由回本機。如用 Shadowrocket，請打開「包含路由 10.7.0.1/32」。"],
@@ -369,19 +370,7 @@ enum L10n {
         .runnerLogs: [.en: "Runner Logs", .zhHans: "Runner 日志", .zhHant: "Runner 日誌"],
         .appLogsSection: [.en: "This App", .zhHans: "本 App", .zhHant: "本 App"],
         .runnerSection: [.en: "Runner", .zhHans: "Runner", .zhHant: "Runner"],
-        .connectRunnerTitle: [.en: "Connect to the Runner", .zhHans: "连接 Runner", .zhHant: "連接 Runner"],
-        .connectRunnerBody: [.en: "Managing clients and reading the runner's log need its approval once. Tap Connect, then long-press the LoopCtrl notification and choose Allow.",
-                             .zhHans: "管理客户端和查看 Runner 日志需要 Runner 授权一次。点击“连接”，然后长按 LoopCtrl 通知并选择“允许”。",
-                             .zhHant: "管理用戶端和查看 Runner 日誌需要 Runner 授權一次。點擊「連接」，然後長按 LoopCtrl 通知並選擇「允許」。"],
-        .connectButton: [.en: "Connect", .zhHans: "连接", .zhHant: "連接"],
-        .waitingApproval: [.en: "Waiting for Allow in the LoopCtrl notification…", .zhHans: "等待在 LoopCtrl 通知中允许…", .zhHant: "等待在 LoopCtrl 通知中允許…"],
         .runnerNotRunningHint: [.en: "The runner is not running. Start the server first.", .zhHans: "Runner 未运行，请先启动服务。", .zhHant: "Runner 未運行，請先啟動服務。"],
-        .keyRejectedHint: [.en: "The runner no longer accepts this app (revoked or expired). Connect again.",
-                           .zhHans: "Runner 已不再接受本 App（已吊销或过期），请重新连接。",
-                           .zhHant: "Runner 已不再接受本 App（已撤銷或過期），請重新連接。"],
-        .pairDeniedHint: [.en: "Not allowed, or no answer within 60 seconds.", .zhHans: "未被允许，或 60 秒内未响应。", .zhHant: "未被允許，或 60 秒內未回應。"],
-        .retryInSeconds: [.en: "Try again in %d s.", .zhHans: "请 %d 秒后重试。", .zhHant: "請 %d 秒後重試。"],
-        .thisApp: [.en: "This app", .zhHans: "本 App", .zhHant: "本 App"],
         .revokeButton: [.en: "Revoke", .zhHans: "吊销", .zhHant: "撤銷"],
         .revokeOthers: [.en: "Revoke All Others", .zhHans: "吊销其他全部", .zhHant: "撤銷其他全部"],
         .revokeConfirmTitle: [.en: "Revoke “%@”?", .zhHans: "吊销“%@”？", .zhHant: "撤銷「%@」？"],
@@ -389,10 +378,6 @@ enum L10n {
                              .zhHans: "其密钥立即失效。如需再次使用，必须重新配对并在本机允许。",
                              .zhHant: "其金鑰立即失效。如需再次使用，必須重新配對並在本機允許。"],
         .revokeOthersConfirm: [.en: "Revoke %d clients?", .zhHans: "吊销 %d 个客户端？", .zhHant: "撤銷 %d 個用戶端？"],
-        .disconnectThisApp: [.en: "Disconnect This App", .zhHans: "断开本 App", .zhHant: "中斷本 App"],
-        .disconnectConfirmBody: [.en: "This app's key is revoked. Viewing clients and logs again needs a new approval.",
-                                 .zhHans: "本 App 的密钥将被吊销，再次查看客户端和日志需要重新允许。",
-                                 .zhHant: "本 App 的金鑰將被撤銷，再次查看用戶端和日誌需要重新允許。"],
         .noClients: [.en: "No authorized clients.", .zhHans: "没有已授权的客户端。", .zhHant: "沒有已授權的用戶端。"],
         .pairedAt: [.en: "Paired %@", .zhHans: "授权于 %@", .zhHant: "授權於 %@"],
         .lastActive: [.en: "active %@", .zhHans: "最近活动 %@", .zhHant: "最近活動 %@"],
@@ -417,9 +402,9 @@ enum L10n {
         .viaOther: [.en: "Other", .zhHans: "其他", .zhHant: "其他"],
         .visibilityLabel: [.en: "Visibility", .zhHans: "可见性", .zhHant: "可見性"],
         .visibilityNearbyPending: [.en: "🟡 LAN · nearby not ready", .zhHans: "🟡 局域网 · 近场未就绪", .zhHant: "🟡 區域網路 · 近場未就緒"],
-        .runnerLocalNetworkDenied: [.en: "⚠️ The runner has no Local Network access, so nearby discovery cannot work. Allow it in Settings › Privacy & Security › Local Network › LoopCtrlUITests-Runner.",
-                                    .zhHans: "⚠️ Runner 没有本地网络权限，近场发现无法使用。请在 设置 › 隐私与安全 › 本地网络 中打开 LoopCtrlUITests-Runner。",
-                                    .zhHant: "⚠️ Runner 沒有本地網路權限，近場探索無法使用。請在 設定 › 隱私權與安全性 › 本地網路 中開啟 LoopCtrlUITests-Runner。"],
+        .runnerLocalNetworkDenied: [.en: "⚠️ LoopCtrl has no Local Network access, so nearby discovery cannot work. Allow it in Settings › Privacy & Security › Local Network › LoopCtrl.",
+                                    .zhHans: "⚠️ LoopCtrl 没有本地网络权限，近场发现无法使用。请在 设置 › 隐私与安全 › 本地网络 中打开 LoopCtrl。",
+                                    .zhHant: "⚠️ LoopCtrl 沒有本地網路權限，近場探索無法使用。請在 設定 › 隱私權與安全性 › 本地網路 中開啟 LoopCtrl。"],
         .visibilityLocal: [.en: "🟢 This device only · safe", .zhHans: "🟢 仅本机 · 安全", .zhHant: "🟢 僅本機 · 安全"],
         .visibilityLAN: [.en: "🟡 LAN", .zhHans: "🟡 局域网", .zhHant: "🟡 區域網路"],
         .visibilityLANNearby: [.en: "🟡 LAN + Nearby (AWDL)", .zhHans: "🟡 局域网 + 近场 (AWDL)", .zhHant: "🟡 區域網路 + 近場 (AWDL)"],

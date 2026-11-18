@@ -364,6 +364,11 @@ func (rl *relay) forward(w http.ResponseWriter, r *http.Request, slug, target st
 
 	req := openRequest{Method: r.Method, Path: target, Peer: peer}
 	for name, values := range r.Header {
+		switch name {
+		case "Cf-Access-Client-Id", "Cf-Access-Client-Secret", "Cf-Access-Jwt-Assertion":
+			// Access authenticates the request at the edge.
+			continue
+		}
 		if hopHeaders[name] || strings.HasPrefix(name, "X-Loopctrl-Relay") {
 			continue
 		}
@@ -465,8 +470,8 @@ func (rl *relay) requireOperator(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-// source is the client address, taken from X-Real-IP only when the direct
-// peer is a trusted proxy.
+// source is the client address, taken from X-Real-IP (or, behind a Cloudflare
+// Tunnel, CF-Connecting-IP) only when the direct peer is a trusted proxy.
 func (rl *relay) source(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -479,6 +484,9 @@ func (rl *relay) source(r *http.Request) string {
 	for _, p := range rl.cfg.trustedHosts {
 		if p.Contains(addr.Unmap()) {
 			if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" {
+				return real
+			}
+			if real := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); real != "" {
 				return real
 			}
 		}

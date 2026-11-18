@@ -1,0 +1,1080 @@
+diff --git a/ffi/Cargo.toml b/ffi/Cargo.toml
+index 98f024f..beed345 100644
+--- a/ffi/Cargo.toml
++++ b/ffi/Cargo.toml
+@@ -39,7 +39,7 @@ crashreportcopymobile = ["idevice/crashreportcopymobile", "afc"]
+ cryptexd = ["idevice/cryptexd", "rsd", "tss"]
+ debug_proxy = ["idevice/debug_proxy"]
+ diagnostics_relay = ["idevice/diagnostics_relay"]
+-dvt = ["idevice/dvt"]
++dvt = ["idevice/dvt", "dep:serde_json"]
+ device_info = ["idevice/device_info"]
+ application_listing = ["idevice/application_listing"]
+ condition_inducer = ["idevice/condition_inducer"]
+diff --git a/ffi/src/dvt/ax.rs b/ffi/src/dvt/ax.rs
+new file mode 100644
+index 0000000..d301c64
+--- /dev/null
++++ b/ffi/src/dvt/ax.rs
+@@ -0,0 +1,121 @@
++use std::{ptr::null_mut, time::Duration};
++
++use crate::{
++    IdeviceFfiError, core_device_proxy::AdapterHandle, ffi_err, rsd::RsdHandshakeHandle,
++    run_sync_local,
++};
++use idevice::dvt::ax::{AxClient, AxElement};
++
++/// Opaque handle to an AX client.
++pub struct AxHandle(pub AxClient);
++
++/// Connects to `remoteAXService` through an RSD handshake.
++///
++/// # Safety
++/// `adapter` and `handshake` must be valid handles from this library.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn ax_connect_rsd(
++    adapter: *mut AdapterHandle,
++    handshake: *mut RsdHandshakeHandle,
++    handle: *mut *mut AxHandle,
++) -> *mut IdeviceFfiError {
++    if adapter.is_null() || handshake.is_null() || handle.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let res = run_sync_local(async {
++        let adapter_ref = unsafe { &mut (*adapter).0 };
++        let handshake_ref = unsafe { &mut (*handshake).0 };
++        AxClient::connect_rsd(adapter_ref, handshake_ref).await
++    });
++    match res {
++        Ok(client) => {
++            unsafe { *handle = Box::into_raw(Box::new(AxHandle(client))) };
++            null_mut()
++        }
++        Err(e) => ffi_err!(e),
++    }
++}
++
++/// Walks the frontmost app's AX tree and returns a JSON document.
++///
++/// The returned string is allocated by Rust; free it with `ax_free_string`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn ax_walk_rsd(
++    handle: *mut AxHandle,
++    max_elements: usize,
++    budget_ms: u64,
++    out_json: *mut *mut std::ffi::c_char,
++) -> *mut IdeviceFfiError {
++    if handle.is_null() || out_json.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    let res = run_sync_local(async {
++        unsafe { &mut (*handle).0 }
++            .walk(max_elements.max(1), Duration::from_millis(budget_ms.max(100)))
++            .await
++    });
++    match res {
++        Ok(elements) => match serde_json::to_string(&json_elements(&elements)) {
++            Ok(json) => {
++                let c = std::ffi::CString::new(json).unwrap_or_default();
++                unsafe { *out_json = c.into_raw() };
++                null_mut()
++            }
++            Err(e) => ffi_err!(IdeviceError::UnexpectedResponse(format!("AXP json: {e}"))),
++        },
++        Err(e) => ffi_err!(e),
++    }
++}
++
++/// Frees a string returned by `ax_walk_rsd`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn ax_free_string(s: *mut std::ffi::c_char) {
++    if !s.is_null() {
++        drop(unsafe { std::ffi::CString::from_raw(s) });
++    }
++}
++
++/// Frees an AX handle.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn ax_free(handle: *mut AxHandle) {
++    if !handle.is_null() {
++        drop(unsafe { Box::from_raw(handle) });
++    }
++}
++
++fn json_elements(elements: &[AxElement]) -> serde_json::Value {
++    let items = elements
++        .iter()
++        .map(|e| {
++            serde_json::json!({
++                "pid": e.object.pid,
++                "object_id": e.object.object_id,
++                "is_app": e.object.is_app,
++                "parent": e.parent,
++                "depth": e.depth,
++                "type": e.element_type,
++                "role": e.role,
++                "traits": e.traits,
++                "label": e.label,
++                "value": e.value,
++                "identifier": e.identifier,
++                "placeholder": e.placeholder,
++                "value_description": e.value_description,
++                "x": e.frame.x,
++                "y": e.frame.y,
++                "width": e.frame.width,
++                "height": e.frame.height,
++                "has_frame": e.has_frame,
++                "is_element": e.is_element,
++                "enabled": e.enabled,
++                "selected": e.selected,
++                "focused": e.focused,
++                "visible": e.visible,
++                "remote": e.remote,
++                "remote_pid": e.remote_pid,
++                "children": e.children_count,
++            })
++        })
++        .collect::<Vec<_>>();
++    serde_json::json!({ "elements": items })
++}
+diff --git a/ffi/src/dvt/mod.rs b/ffi/src/dvt/mod.rs
+index 0d37743..dd97c77 100644
+--- a/ffi/src/dvt/mod.rs
++++ b/ffi/src/dvt/mod.rs
+@@ -4,6 +4,7 @@
+ pub mod location_simulation;
+ 
+ pub mod notifications;
++pub mod ax;
+ pub mod process_control;
+ pub mod remote_server;
+ pub mod screenshot;
+diff --git a/idevice/src/services/dvt/ax.rs b/idevice/src/services/dvt/ax.rs
+new file mode 100644
+index 0000000..6be007e
+--- /dev/null
++++ b/idevice/src/services/dvt/ax.rs
+@@ -0,0 +1,826 @@
++//! AccessibilityPlatformTranslation (AXP) client for
++//! `com.apple.accessibility.axAuditDaemon.remoteAXService`.
++//!
++//! This is the service Xcode's Device Hub uses to read an iPhone's element
++//! tree over CoreDevice. It speaks DTX; requests and responses are
++//! NSKeyedArchiver archives of AXPTranslatorRequest / AXPTranslatorResponse.
++
++use std::{collections::HashMap, time::Duration};
++
++use plist::{Dictionary, Uid, Value};
++use tokio::sync::mpsc;
++
++use crate::{
++    IdeviceError, ReadWrite, RsdProvider,
++    services::{
++        dvt::{
++            message::{AuxValue, Message},
++            remote_server::{IncomingHandlerOutcome, RemoteServerClient},
++        },
++        rsd::RsdHandshake,
++    },
++};
++
++pub const AX_SERVICE: &str = "com.apple.accessibility.axAuditDaemon.remoteAXService";
++
++const AXP_HOST_API_VERSION: u64 = 7;
++const AXP_CLIENT_TYPE: u64 = 2;
++const AXP_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
++const AXP_MAX_DEPTH: usize = 40;
++
++const AXP_REQ_FRONTMOST_APP: i64 = 4;
++const AXP_REQ_ATTRIBUTES: i64 = 5;
++
++const AXP_ATTR_CHILDREN: i64 = 8;
++const AXP_ATTR_NAVIGATION_ORDER: i64 = 9;
++const AXP_ATTR_FRAME: i64 = 21;
++const AXP_ATTR_IDENTIFIER: i64 = 25;
++const AXP_ATTR_IS_ELEMENT: i64 = 26;
++const AXP_ATTR_IS_ENABLED: i64 = 27;
++const AXP_ATTR_IS_FOCUSED: i64 = 28;
++const AXP_ATTR_IS_SELECTED: i64 = 30;
++const AXP_ATTR_IS_VISIBLE: i64 = 32;
++const AXP_ATTR_LABEL: i64 = 33;
++const AXP_ATTR_PLACEHOLDER: i64 = 42;
++const AXP_ATTR_ROLE: i64 = 45;
++const AXP_ATTR_VALUE: i64 = 53;
++const AXP_ATTR_AUTOMATION_TYPE: i64 = 61;
++const AXP_ATTR_VALUE_DESCRIPTION: i64 = 64;
++const AXP_ATTR_IS_REMOTE_ELEMENT: i64 = 66;
++const AXP_ATTR_REMOTE_ELEMENT_PID: i64 = 69;
++const AXP_ATTR_TRAITS: i64 = 77;
++
++const AXP_WALK_ATTRS: [i64; 18] = [
++    AXP_ATTR_CHILDREN,
++    AXP_ATTR_NAVIGATION_ORDER,
++    AXP_ATTR_FRAME,
++    AXP_ATTR_LABEL,
++    AXP_ATTR_VALUE,
++    AXP_ATTR_IS_ELEMENT,
++    AXP_ATTR_IDENTIFIER,
++    AXP_ATTR_AUTOMATION_TYPE,
++    AXP_ATTR_TRAITS,
++    AXP_ATTR_IS_ENABLED,
++    AXP_ATTR_IS_SELECTED,
++    AXP_ATTR_IS_FOCUSED,
++    AXP_ATTR_PLACEHOLDER,
++    AXP_ATTR_VALUE_DESCRIPTION,
++    AXP_ATTR_IS_VISIBLE,
++    AXP_ATTR_IS_REMOTE_ELEMENT,
++    AXP_ATTR_REMOTE_ELEMENT_PID,
++    AXP_ATTR_ROLE,
++];
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
++pub struct AxpObject {
++    pub pid: i32,
++    pub object_id: u64,
++    pub is_app: bool,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub struct AxpRect {
++    pub x: f64,
++    pub y: f64,
++    pub width: f64,
++    pub height: f64,
++}
++
++#[derive(Debug, Clone)]
++pub enum AxValue {
++    Null,
++    Bool(bool),
++    Int(i64),
++    UInt(u64),
++    Real(f64),
++    String(String),
++    Data(Vec<u8>),
++    Array(Vec<AxValue>),
++    Dict(Vec<(AxValue, AxValue)>),
++    Object(AxpObject),
++    Response(Box<AxpResponse>),
++    Rect(AxpRect),
++    Point(f64, f64),
++    Range(i64, i64),
++    Unknown(String, Vec<(String, AxValue)>),
++}
++
++impl AxValue {
++    fn as_string(&self) -> Option<String> {
++        match self {
++            AxValue::String(s) => Some(s.clone()),
++            AxValue::Int(n) => Some(n.to_string()),
++            AxValue::UInt(n) => Some(n.to_string()),
++            AxValue::Real(n) => Some(n.to_string()),
++            AxValue::Bool(b) => Some(if *b { "1" } else { "0" }.to_string()),
++            _ => None,
++        }
++    }
++
++    fn as_bool(&self) -> Option<bool> {
++        match self {
++            AxValue::Bool(b) => Some(*b),
++            AxValue::Int(n) => Some(*n != 0),
++            AxValue::UInt(n) => Some(*n != 0),
++            _ => None,
++        }
++    }
++
++    fn as_i64(&self) -> Option<i64> {
++        match self {
++            AxValue::Int(n) => Some(*n),
++            AxValue::UInt(n) => i64::try_from(*n).ok(),
++            AxValue::Bool(b) => Some(if *b { 1 } else { 0 }),
++            _ => None,
++        }
++    }
++}
++
++#[derive(Debug, Clone)]
++pub struct AxpResponse {
++    pub request_type: i64,
++    pub attribute: i64,
++    pub notification: i64,
++    pub error: i64,
++    pub object: Option<AxpObject>,
++    pub result: AxValue,
++}
++
++#[derive(Debug, Clone)]
++pub struct AxElement {
++    pub object: AxpObject,
++    pub parent: i32,
++    pub depth: i32,
++    pub element_type: i64,
++    pub role: i64,
++    pub traits: u64,
++    pub label: String,
++    pub value: String,
++    pub identifier: String,
++    pub placeholder: String,
++    pub value_description: String,
++    pub frame: AxpRect,
++    pub has_frame: bool,
++    pub is_element: bool,
++    pub enabled: bool,
++    pub selected: bool,
++    pub focused: bool,
++    pub visible: bool,
++    pub remote: bool,
++    pub remote_pid: i64,
++    pub children_count: usize,
++    pub children: Vec<AxpObject>,
++}
++
++struct AxpRequest {
++    request_type: i64,
++    attribute: i64,
++    object: Option<AxpObject>,
++    params: Option<AxParam>,
++}
++
++enum AxParam {
++    Dict(Vec<(String, AxParam)>),
++    Array(Vec<AxParam>),
++    Int(i64),
++}
++
++pub struct AxClient {
++    client: RemoteServerClient<Box<dyn ReadWrite>>,
++    responses: mpsc::UnboundedReceiver<AxpResponse>,
++}
++
++impl std::fmt::Debug for AxClient {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("AxClient").finish_non_exhaustive()
++    }
++}
++
++impl AxClient {
++    /// Connect to remoteAXService over an existing RSD handshake.
++    pub async fn connect_rsd(
++        provider: &mut impl RsdProvider,
++        handshake: &mut RsdHandshake,
++    ) -> Result<Self, IdeviceError> {
++        let service = handshake
++            .services
++            .get(AX_SERVICE)
++            .ok_or(IdeviceError::ServiceNotFound)?;
++        let stream = provider.connect_to_service_port(service.port).await?;
++        let mut client = RemoteServerClient::with_label(stream, "remote-ax");
++
++        let (tx, responses) = mpsc::unbounded_channel();
++        let handler_tx = tx.clone();
++        let mut root = client.root_channel().detach();
++        root.set_incoming_handler(move |msg| {
++            let tx = handler_tx.clone();
++            async move {
++                if let Some(reply) = handle_incoming(&msg, &tx) {
++                    Ok(IncomingHandlerOutcome::Reply(reply))
++                } else {
++                    Ok(IncomingHandlerOutcome::HandledNoReply)
++                }
++            }
++        })
++        .await;
++
++        // Some images send a greeting first; read it if it is already there.
++        if let Ok(Ok(msg)) =
++            crate::time::timeout(Duration::from_millis(200), client.read_message(0)).await
++        {
++            if let Some(reply) = handle_incoming(&msg, &tx) {
++                let _ = root
++                    .send_raw_reply_for(
++                        msg.message_header.identifier(),
++                        msg.message_header.conversation_index(),
++                        &reply,
++                    )
++                    .await;
++            }
++        }
++
++        let mut caps = Dictionary::new();
++        caps.insert(
++            "com.apple.private.DTXBlockCompression".into(),
++            Value::Integer(2i64.into()),
++        );
++        caps.insert(
++            "com.apple.private.DTXConnection".into(),
++            Value::Integer(1i64.into()),
++        );
++        client
++            .call_method(
++                0,
++                Some("_notifyOfPublishedCapabilities:"),
++                Some(vec![AuxValue::archived_value(Value::Dictionary(caps))]),
++                false,
++            )
++            .await?;
++
++        client
++            .call_method_with_reply(0, Some("deviceAPIVersion"), None)
++            .await?;
++        client
++            .call_method(
++                0,
++                Some("clientNeedsAccessibility:"),
++                Some(vec![AuxValue::archived_value(Value::Boolean(true))]),
++                false,
++            )
++            .await?;
++
++        Ok(Self { client, responses })
++    }
++
++    pub async fn frontmost_app(&mut self) -> Result<AxpObject, IdeviceError> {
++        let resp = self
++            .request(AxpRequest {
++                request_type: AXP_REQ_FRONTMOST_APP,
++                attribute: 0,
++                object: None,
++                params: None,
++            })
++            .await?;
++        match resp.result {
++            AxValue::Object(o) => Ok(o),
++            _ => Err(IdeviceError::UnexpectedResponse(
++                "remote accessibility: no frontmost app".into(),
++            )),
++        }
++    }
++
++    pub async fn walk(
++        &mut self,
++        max_elements: usize,
++        budget: Duration,
++    ) -> Result<Vec<AxElement>, IdeviceError> {
++        let app = self.frontmost_app().await?;
++        let mut stack = vec![(app, -1, 0i32)];
++        let mut out = Vec::new();
++        let deadline = std::time::Instant::now() + budget;
++        while let Some((object, parent, depth)) = stack.pop() {
++            if out.len() >= max_elements
++                || std::time::Instant::now() > deadline
++                || depth > AXP_MAX_DEPTH as i32
++            {
++                break;
++            }
++            let resp = self
++                .request(AxpRequest {
++                    request_type: AXP_REQ_ATTRIBUTES,
++                    attribute: 0,
++                    object: Some(object),
++                    params: Some(AxParam::Dict(vec![(
++                        "attributes".into(),
++                        AxParam::Array(AXP_WALK_ATTRS.iter().map(|n| AxParam::Int(*n)).collect()),
++                    )])),
++                })
++                .await?;
++            let attrs = match resp.result {
++                AxValue::Dict(d) => d,
++                _ => {
++                    return Err(IdeviceError::UnexpectedResponse(
++                        "remote accessibility: attributes without a dictionary".into(),
++                    ))
++                }
++            };
++            let element = element_from(object, attrs, parent, depth);
++            let children = element.children.clone();
++            let index = out.len() as i32;
++            out.push(element);
++            for child in children.into_iter().rev() {
++                stack.push((child, index, depth + 1));
++            }
++        }
++        Ok(out)
++    }
++
++    async fn request(&mut self, req: AxpRequest) -> Result<AxpResponse, IdeviceError> {
++        let archive = encode_request(&req)?;
++        self.client
++            .call_method(
++                0,
++                Some("processDataFromHost:"),
++                Some(vec![AuxValue::archived_value(Value::Data(archive))]),
++                false,
++            )
++            .await?;
++        let deadline = tokio::time::Instant::now() + AXP_REQUEST_TIMEOUT;
++        loop {
++            let resp = tokio::time::timeout_at(deadline, self.responses.recv())
++                .await
++                .map_err(|_| IdeviceError::UnexpectedResponse("remote accessibility: no answer".into()))?
++                .ok_or_else(|| {
++                    IdeviceError::UnexpectedResponse("remote accessibility: connection closed".into())
++                })?;
++            if resp.notification == 0 && resp.request_type == req.request_type {
++                return Ok(resp);
++            }
++        }
++    }
++}
++
++fn handle_incoming(msg: &Message, tx: &mpsc::UnboundedSender<AxpResponse>) -> Option<Vec<u8>> {
++    let selector = msg.data.as_ref().and_then(|v| v.as_string())?;
++    match selector {
++        "hostAPIVersion" => {
++            let bytes = ns_keyed_archive::encode::encode_to_bytes(Value::Integer(
++                AXP_HOST_API_VERSION.into(),
++            ))
++            .ok()?;
++            Some(bytes)
++        }
++        "processDataFromRemoteDevice:" => {
++            let arg = msg.aux.as_ref()?.values.first()?;
++            let AuxValue::Array(bytes) = arg else {
++                return None;
++            };
++            let Value::Data(inner) = ns_keyed_archive::decode::from_bytes(bytes).ok()? else {
++                return None;
++            };
++            let resp = decode_response(&inner).ok()?;
++            let _ = tx.send(resp);
++            None
++        }
++        _ => None,
++    }
++}
++
++fn element_from(object: AxpObject, attrs: Vec<(AxValue, AxValue)>, parent: i32, depth: i32) -> AxElement {
++    let get = |key: i64| -> Option<&AxValue> {
++        attrs.iter().find_map(|(k, v)| {
++            if k.as_i64() == Some(key) {
++                Some(v)
++            } else {
++                None
++            }
++        })
++    };
++    let children = get(AXP_ATTR_NAVIGATION_ORDER)
++        .or_else(|| get(AXP_ATTR_CHILDREN))
++        .and_then(|v| match v {
++            AxValue::Array(items) => Some(
++                items
++                    .iter()
++                    .filter_map(|item| match item {
++                        AxValue::Object(o) => Some(*o),
++                        _ => None,
++                    })
++                    .collect::<Vec<_>>(),
++            ),
++            _ => None,
++        })
++        .unwrap_or_default();
++    let frame = match get(AXP_ATTR_FRAME) {
++        Some(AxValue::Rect(r)) => (*r, true),
++        _ => (
++            AxpRect {
++                x: 0.0,
++                y: 0.0,
++                width: 0.0,
++                height: 0.0,
++            },
++            false,
++        ),
++    };
++    AxElement {
++        object,
++        parent,
++        depth,
++        element_type: get(AXP_ATTR_AUTOMATION_TYPE).and_then(AxValue::as_i64).unwrap_or(0),
++        role: get(AXP_ATTR_ROLE).and_then(AxValue::as_i64).unwrap_or(0),
++        traits: get(AXP_ATTR_TRAITS)
++            .and_then(AxValue::as_i64)
++            .unwrap_or(0) as u64,
++        label: get(AXP_ATTR_LABEL).and_then(AxValue::as_string).unwrap_or_default(),
++        value: get(AXP_ATTR_VALUE).and_then(AxValue::as_string).unwrap_or_default(),
++        identifier: get(AXP_ATTR_IDENTIFIER)
++            .and_then(AxValue::as_string)
++            .unwrap_or_default(),
++        placeholder: get(AXP_ATTR_PLACEHOLDER)
++            .and_then(AxValue::as_string)
++            .unwrap_or_default(),
++        value_description: get(AXP_ATTR_VALUE_DESCRIPTION)
++            .and_then(AxValue::as_string)
++            .unwrap_or_default(),
++        frame: frame.0,
++        has_frame: frame.1,
++        is_element: get(AXP_ATTR_IS_ELEMENT).and_then(AxValue::as_bool).unwrap_or(false),
++        enabled: get(AXP_ATTR_IS_ENABLED).and_then(AxValue::as_bool).unwrap_or(true),
++        selected: get(AXP_ATTR_IS_SELECTED).and_then(AxValue::as_bool).unwrap_or(false),
++        focused: get(AXP_ATTR_IS_FOCUSED).and_then(AxValue::as_bool).unwrap_or(false),
++        visible: get(AXP_ATTR_IS_VISIBLE).and_then(AxValue::as_bool).unwrap_or(true),
++        remote: get(AXP_ATTR_IS_REMOTE_ELEMENT)
++            .and_then(AxValue::as_bool)
++            .unwrap_or(false),
++        remote_pid: get(AXP_ATTR_REMOTE_ELEMENT_PID)
++            .and_then(AxValue::as_i64)
++            .unwrap_or(0),
++        children_count: children.len(),
++        children,
++    }
++}
++
++fn encode_request(req: &AxpRequest) -> Result<Vec<u8>, IdeviceError> {
++    let mut writer = KeyedWriter::new();
++    let root = writer.add(Value::Dictionary(Dictionary::new()));
++    let mut dict = Dictionary::new();
++    dict.insert(
++        "requestType".into(),
++        Value::Integer(req.request_type.into()),
++    );
++    dict.insert(
++        "attributeType".into(),
++        Value::Integer(req.attribute.into()),
++    );
++    dict.insert("actionType".into(), Value::Integer(0.into()));
++    dict.insert(
++        "clientType".into(),
++        Value::Integer((AXP_CLIENT_TYPE as i64).into()),
++    );
++    dict.insert(
++        "translation".into(),
++        Value::Uid(match req.object {
++            Some(o) => {
++                let value = writer.object_value(o)?;
++                writer.add(value)
++            }
++            None => Uid::new(0),
++        }),
++    );
++    dict.insert(
++        "parameters".into(),
++        Value::Uid(match &req.params {
++            Some(p) => writer.param_value(p)?,
++            None => Uid::new(0),
++        }),
++    );
++    dict.insert(
++        "$class".into(),
++        Value::Uid(writer.class("AXPTranslatorRequest")),
++    );
++    writer.replace(root, Value::Dictionary(dict));
++    writer.finish(root)
++}
++
++struct KeyedWriter {
++    objects: Vec<Value>,
++    classes: HashMap<String, Uid>,
++}
++
++impl KeyedWriter {
++    fn new() -> Self {
++        Self {
++            objects: vec![Value::String("$null".into())],
++            classes: HashMap::new(),
++        }
++    }
++
++    fn add(&mut self, value: Value) -> Uid {
++        self.objects.push(value);
++        Uid::new((self.objects.len() - 1) as u64)
++    }
++
++    fn replace(&mut self, uid: Uid, value: Value) {
++        if let Some(slot) = self.objects.get_mut(uid.get() as usize) {
++            *slot = value;
++        }
++    }
++
++    fn class(&mut self, name: &str) -> Uid {
++        if let Some(uid) = self.classes.get(name) {
++            return *uid;
++        }
++        let mut d = Dictionary::new();
++        d.insert("$classname".into(), Value::String(name.into()));
++        d.insert(
++            "$classes".into(),
++            Value::Array(vec![
++                Value::String(name.into()),
++                Value::String("NSObject".into()),
++            ]),
++        );
++        let uid = self.add(Value::Dictionary(d));
++        self.classes.insert(name.into(), uid);
++        uid
++    }
++
++    fn object_value(&mut self, object: AxpObject) -> Result<Value, IdeviceError> {
++        let mut d = Dictionary::new();
++        d.insert(
++            "$class".into(),
++            Value::Uid(self.class("AXPTranslationObject")),
++        );
++        d.insert("bridgeDelegateToken".into(), Value::Uid(Uid::new(0)));
++        d.insert("didPopuldateAppInfo".into(), Value::Boolean(false));
++        d.insert(
++            "isApplicationElement".into(),
++            Value::Boolean(object.is_app),
++        );
++        let id = self.add(Value::Integer((object.object_id as i64).into()));
++        d.insert("objectID".into(), Value::Uid(id));
++        d.insert("pid".into(), Value::Integer((object.pid as i64).into()));
++        d.insert("rawElementData".into(), Value::Uid(Uid::new(0)));
++        Ok(Value::Dictionary(d))
++    }
++
++    fn param_value(&mut self, param: &AxParam) -> Result<Uid, IdeviceError> {
++        match param {
++            AxParam::Int(n) => Ok(self.add(Value::Integer((*n).into()))),
++            AxParam::Array(items) => {
++                let values = items
++                    .iter()
++                    .map(|item| self.param_value(item).map(Value::Uid))
++                    .collect::<Result<Vec<_>, _>>()?;
++                let mut d = Dictionary::new();
++                d.insert("$class".into(), Value::Uid(self.class("NSArray")));
++                d.insert("NS.objects".into(), Value::Array(values));
++                Ok(self.add(Value::Dictionary(d)))
++            }
++            AxParam::Dict(items) => {
++                let mut keys = Vec::with_capacity(items.len());
++                let mut values = Vec::with_capacity(items.len());
++                for (key, value) in items {
++                    keys.push(Value::Uid(self.add(Value::String(key.clone()))));
++                    values.push(Value::Uid(self.param_value(value)?));
++                }
++                let mut d = Dictionary::new();
++                d.insert("$class".into(), Value::Uid(self.class("NSDictionary")));
++                d.insert("NS.keys".into(), Value::Array(keys));
++                d.insert("NS.objects".into(), Value::Array(values));
++                Ok(self.add(Value::Dictionary(d)))
++            }
++        }
++    }
++
++    fn finish(mut self, root: Uid) -> Result<Vec<u8>, IdeviceError> {
++        let mut top = Dictionary::new();
++        top.insert("root".into(), Value::Uid(root));
++        let mut archive = Dictionary::new();
++        archive.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
++        archive.insert("$version".into(), Value::Integer(100_000.into()));
++        archive.insert("$top".into(), Value::Dictionary(top));
++        archive.insert(
++            "$objects".into(),
++            Value::Array(std::mem::take(&mut self.objects)),
++        );
++        let mut out = Vec::new();
++        Value::Dictionary(archive)
++            .to_writer_binary(&mut out)
++            .map_err(|e| IdeviceError::UnexpectedResponse(format!("AXP encode: {e}")))?;
++        Ok(out)
++    }
++}
++
++fn decode_response(data: &[u8]) -> Result<AxpResponse, IdeviceError> {
++    let value = Value::from_reader(std::io::Cursor::new(data))
++        .map_err(|e| IdeviceError::UnexpectedResponse(format!("AXP plist: {e}")))?;
++    let Value::Dictionary(archive) = value else {
++        return Err(IdeviceError::UnexpectedResponse("AXP: not an archive".into()));
++    };
++    let objects = match archive.get("$objects") {
++        Some(Value::Array(items)) => items.clone(),
++        _ => return Err(IdeviceError::UnexpectedResponse("AXP: no $objects".into())),
++    };
++    let root = archive
++        .get("$top")
++        .and_then(|v| v.as_dictionary())
++        .and_then(|d| d.get("root"))
++        .and_then(|v| v.as_uid().copied())
++        .ok_or_else(|| IdeviceError::UnexpectedResponse("AXP: no root".into()))?;
++    let resolved = resolve(&objects, Value::Uid(root))?;
++    match resolved {
++        AxValue::Response(r) => Ok(*r),
++        _ => Err(IdeviceError::UnexpectedResponse(
++            "AXP: root is not a response".into(),
++        )),
++    }
++}
++
++fn resolve(objects: &[Value], value: Value) -> Result<AxValue, IdeviceError> {
++    let value = match value {
++        Value::Uid(uid) => objects
++            .get(uid.get() as usize)
++            .cloned()
++            .ok_or_else(|| IdeviceError::UnexpectedResponse("AXP: UID out of range".into()))?,
++        other => other,
++    };
++    match value {
++        Value::String(s) if s == "$null" => Ok(AxValue::Null),
++        Value::Boolean(b) => Ok(AxValue::Bool(b)),
++        Value::Integer(i) => Ok(AxValue::Int(i.as_signed().unwrap_or(0))),
++        Value::Real(r) => Ok(AxValue::Real(r)),
++        Value::String(s) => Ok(AxValue::String(s)),
++        Value::Data(d) => Ok(AxValue::Data(d)),
++        Value::Array(items) => Ok(AxValue::Array(
++            items
++                .into_iter()
++                .map(|v| resolve(objects, v))
++                .collect::<Result<Vec<_>, _>>()?,
++        )),
++        Value::Dictionary(d) => resolve_dict(objects, d),
++        _ => Ok(AxValue::Null),
++    }
++}
++
++fn resolve_dict(objects: &[Value], d: Dictionary) -> Result<AxValue, IdeviceError> {
++    let class = d
++        .get("$class")
++        .and_then(|v| v.as_uid().copied())
++        .and_then(|uid| objects.get(uid.get() as usize))
++        .and_then(|v| v.as_dictionary())
++        .and_then(|c| c.get("$classname"))
++        .and_then(|v| v.as_string())
++        .unwrap_or("");
++    match class {
++        "NSDictionary" | "NSMutableDictionary" => {
++            let keys = d
++                .get("NS.keys")
++                .and_then(|v| v.as_array())
++                .map(|v| v.as_slice())
++                .unwrap_or(&[]);
++            let vals = d
++                .get("NS.objects")
++                .and_then(|v| v.as_array())
++                .map(|v| v.as_slice())
++                .unwrap_or(&[]);
++            let mut out = Vec::with_capacity(keys.len());
++            for (k, v) in keys.iter().zip(vals.iter()) {
++                out.push((resolve(objects, k.clone())?, resolve(objects, v.clone())?));
++            }
++            Ok(AxValue::Dict(out))
++        }
++        "NSArray" | "NSMutableArray" | "NSSet" | "NSMutableSet" | "NSOrderedSet" => {
++            let vals = d
++                .get("NS.objects")
++                .and_then(|v| v.as_array())
++                .map(|v| v.as_slice())
++                .unwrap_or(&[]);
++            Ok(AxValue::Array(
++                vals.iter()
++                    .map(|v| resolve(objects, v.clone()))
++                    .collect::<Result<Vec<_>, _>>()?,
++            ))
++        }
++        "NSString" | "NSMutableString" => resolve(
++            objects,
++            d.get("NS.string").cloned().unwrap_or(Value::String(String::new())),
++        ),
++        "NSAttributedString" | "NSMutableAttributedString" => resolve(
++            objects,
++            d.get("NSString").cloned().unwrap_or(Value::String(String::new())),
++        ),
++        "NSData" | "NSMutableData" => resolve(
++            objects,
++            d.get("NS.data").cloned().unwrap_or(Value::Data(Vec::new())),
++        ),
++        "NSValue" => {
++            if let Some(v) = d.get("NS.rectval") {
++                if let AxValue::String(s) = resolve(objects, v.clone())? {
++                    return Ok(AxValue::Rect(parse_rect(&s)?));
++                }
++            }
++            if let Some(v) = d.get("NS.pointval") {
++                if let AxValue::String(s) = resolve(objects, v.clone())? {
++                    let (x, y) = parse_point(&s)?;
++                    return Ok(AxValue::Point(x, y));
++                }
++            }
++            if let Some(len) = d.get("NS.rangeval.length") {
++                return Ok(AxValue::Range(
++                    d.get("NS.rangeval.location")
++                        .and_then(|v| v.as_unsigned_integer())
++                        .unwrap_or(0) as i64,
++                    len.as_unsigned_integer().unwrap_or(0) as i64,
++                ));
++            }
++            Ok(AxValue::Dict(Vec::new()))
++        }
++        "AXPTranslationObject" => Ok(AxValue::Object(AxpObject {
++            pid: d
++                .get("pid")
++                .and_then(|v| v.as_signed_integer())
++                .unwrap_or(0) as i32,
++            object_id: d
++                .get("objectID")
++                .and_then(|v| v.as_unsigned_integer())
++                .unwrap_or(0),
++            is_app: d
++                .get("isApplicationElement")
++                .and_then(|v| v.as_boolean())
++                .unwrap_or(false),
++        })),
++        "AXPTranslatorResponse" => {
++            let mut resp = AxpResponse {
++                request_type: d
++                    .get("associatedRequestType")
++                    .and_then(|v| v.as_signed_integer())
++                    .unwrap_or(0),
++                attribute: d
++                    .get("attribute")
++                    .and_then(|v| v.as_signed_integer())
++                    .unwrap_or(0),
++                notification: d
++                    .get("notification")
++                    .and_then(|v| v.as_signed_integer())
++                    .unwrap_or(0),
++                error: d
++                    .get("error")
++                    .and_then(|v| v.as_signed_integer())
++                    .unwrap_or(0),
++                object: None,
++                result: AxValue::Null,
++            };
++            if let Some(v) = d.get("associatedTranslationObject") {
++                if let AxValue::Object(o) = resolve(objects, v.clone())? {
++                    resp.object = Some(o);
++                }
++            }
++            if let Some(v) = d.get("resultData") {
++                resp.result = resolve(objects, v.clone())?;
++            }
++            Ok(AxValue::Response(Box::new(resp)))
++        }
++        _ => {
++            let mut fields = Vec::new();
++            for (k, v) in d.iter() {
++                if k == "$class" {
++                    continue;
++                }
++                fields.push((k.clone(), resolve(objects, v.clone())?));
++            }
++            Ok(AxValue::Unknown(class.into(), fields))
++        }
++    }
++}
++
++fn parse_rect(s: &str) -> Result<AxpRect, IdeviceError> {
++    let nums = s
++        .split(|c: char| c == '{' || c == '}' || c == ',' || c == ' ')
++        .filter(|p| !p.is_empty())
++        .map(|p| p.parse::<f64>())
++        .collect::<Result<Vec<_>, _>>()
++        .map_err(|_| IdeviceError::UnexpectedResponse(format!("AXP: bad rect {s}")))?;
++    if nums.len() != 4 {
++        return Err(IdeviceError::UnexpectedResponse(format!("AXP: bad rect {s}")));
++    }
++    Ok(AxpRect {
++        x: nums[0],
++        y: nums[1],
++        width: nums[2],
++        height: nums[3],
++    })
++}
++
++fn parse_point(s: &str) -> Result<(f64, f64), IdeviceError> {
++    let nums = s
++        .split(|c: char| c == '{' || c == '}' || c == ',' || c == ' ')
++        .filter(|p| !p.is_empty())
++        .map(|p| p.parse::<f64>())
++        .collect::<Result<Vec<_>, _>>()
++        .map_err(|_| IdeviceError::UnexpectedResponse(format!("AXP: bad point {s}")))?;
++    if nums.len() != 2 {
++        return Err(IdeviceError::UnexpectedResponse(format!("AXP: bad point {s}")));
++    }
++    Ok((nums[0], nums[1]))
++}
+diff --git a/idevice/src/services/dvt/mod.rs b/idevice/src/services/dvt/mod.rs
+index f364c53..ec587cd 100644
+--- a/idevice/src/services/dvt/mod.rs
++++ b/idevice/src/services/dvt/mod.rs
+@@ -6,6 +6,7 @@ use crate::{Idevice, IdeviceError, ReadWrite, obf};
+ 
+ #[cfg(feature = "application_listing")]
+ pub mod application_listing;
++pub mod ax;
+ #[cfg(feature = "condition_inducer")]
+ pub mod condition_inducer;
+ #[cfg(feature = "device_info")]
+diff --git a/tools/src/ax.rs b/tools/src/ax.rs
+new file mode 100644
+index 0000000..f1cc268
+--- /dev/null
++++ b/tools/src/ax.rs
+@@ -0,0 +1,48 @@
++use std::time::Duration;
++
++use idevice::{
++    IdeviceService, core_device_proxy::CoreDeviceProxy, dvt::ax::AxClient,
++    provider::IdeviceProvider, rsd::RsdHandshake,
++};
++use jkcli::{CollectedArguments, JkCommand};
++
++pub fn register() -> JkCommand {
++    JkCommand::new()
++        .help("Read the accessibility tree through remoteAXService")
++        .with_subcommand(
++            "walk",
++            JkCommand::new().help("Walk the frontmost app's accessibility tree"),
++        )
++}
++
++pub async fn main(_arguments: &CollectedArguments, provider: Box<dyn IdeviceProvider>) {
++    let proxy = CoreDeviceProxy::connect(&*provider)
++        .await
++        .expect("no core device proxy");
++    let rsd_port = proxy.tunnel_info().server_rsd_port;
++    let adapter = proxy.create_software_tunnel().expect("no software tunnel");
++    let mut adapter = adapter.to_async_handle();
++    let stream = adapter.connect(rsd_port).await.expect("no RSD connect");
++    let mut handshake = RsdHandshake::new(stream).await.expect("no RSD handshake");
++    let mut ax = AxClient::connect_rsd(&mut adapter, &mut handshake)
++        .await
++        .expect("no remoteAXService");
++    let elements = ax
++        .walk(400, Duration::from_secs(8))
++        .await
++        .expect("walk failed");
++    for (i, e) in elements.iter().enumerate() {
++        println!(
++            "{i:3} d={} pid={} id={} type={} role={} label={:?} value={:?} ident={:?} frame={:?}",
++            e.depth,
++            e.object.pid,
++            e.object.object_id,
++            e.element_type,
++            e.role,
++            e.label,
++            e.value,
++            e.identifier,
++            e.frame
++        );
++    }
++}
+diff --git a/tools/src/main.rs b/tools/src/main.rs
+index 7f95001..5b41978 100644
+--- a/tools/src/main.rs
++++ b/tools/src/main.rs
+@@ -17,6 +17,7 @@ mod afc;
+ mod amfi;
+ mod app_service;
+ mod application_listing;
++mod ax;
+ mod bt_packet_logger;
+ mod companion_proxy;
+ mod condition_inducer;
+@@ -133,6 +134,7 @@ async fn async_main() {
+         .with_subcommand("afc", afc::register())
+         .with_subcommand("amfi", amfi::register())
+         .with_subcommand("app_service", app_service::register())
++        .with_subcommand("ax", ax::register())
+         .with_subcommand("bt_packet_logger", bt_packet_logger::register())
+         .with_subcommand("companion_proxy", companion_proxy::register())
+         .with_subcommand("crash_logs", crash_logs::register())
+@@ -244,6 +246,9 @@ async fn async_main() {
+         "app_service" => {
+             app_service::main(sub_args, provider).await;
+         }
++        "ax" => {
++            ax::main(sub_args, provider).await;
++        }
+         "bt_packet_logger" => {
+             bt_packet_logger::main(sub_args, provider).await;
+         }

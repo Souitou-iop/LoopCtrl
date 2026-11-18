@@ -6,7 +6,7 @@ import Network
 final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
     private var server: JSONRPCServer?
     private var app: XCUIApplication!
-    private var actionHandler: ActionHandler?
+    private var actionHandler: (any RPCActionHandler)?
     private var pendingAuthCompletions: [String: (Bool) -> Void] = [:]
     /// Notification id of the pairing request awaiting an answer (at most one).
     private var currentAuthRequestID: String?
@@ -40,14 +40,21 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
     }
     /// Longest one accessibility message to an app may take (see setAXTimeout).
     static let axTimeoutSeconds = 5.0
+    /// The app process was bootstrapped as a unit test, not a UI test:
+    /// no Automation Mode, no testmanagerd accessibility session.
+    static var usesCoreDeviceEngine: Bool {
+        ProcessInfo.processInfo.environment[ControlEngine.environmentKey]
+            == ControlEngine.coreDevice.rawValue
+    }
 
     /// Persisted preference key. Defaults to false (localhost-only) on a fresh install.
     static let allowRemoteAccessKey = "allowRemoteAccess"
 
     private var remoteAccessEnabled = false
     private var keepRunning = true
-    /// All-in-one: Start is re-enabling Automation Mode (restartParkedService).
+    /// Start is re-enabling Automation Mode (restartParkedService).
     private var reacquiringAutomation = false
+    private var uiAutomationReady = !EarlyURLHook.isInProcess()
 
     /// Reads the persisted remote-access preference. Absent key → false (local only).
     private static var persistedRemoteAccess: Bool {
@@ -99,7 +106,9 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         // the passcode UI — which stalls setUp and the runner exits silently. We
         // only hold the reference; the first real action reads app.frame lazily
         // (well after unlock).
-        app = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        if !Self.usesCoreDeviceEngine && uiAutomationReady {
+            app = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        }
 
         URLSchemeHandler.installURLHandler()
         setupNotifications()
@@ -245,6 +254,9 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
     /// waited behind every action on the main thread — with quick taps the
     /// picture stopped while the taps went on.
     static func offMainFrame(jpegQuality: Double) -> (image: UIImage, jpeg: Data?)? {
+        // CoreDevice capture is serialized by its own lock and can run on a
+        // worker even before XCTest's JPEG support has ever been probed.
+        if usesCoreDeviceEngine { return captureFrame(jpegQuality: jpegQuality) }
         guard jpegCaptureAvailable != nil else { return nil }
         let now = ProcessInfo.processInfo.systemUptime
         offMainLock.lock()
@@ -285,6 +297,14 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
     /// path produced them (the screen stream compares them to skip frames
     /// that did not change).
     static func captureFrame(jpegQuality: Double) -> (image: UIImage, jpeg: Data?)? {
+        // A unit-test bootstrap has no XCTest UI authorization. Its fallback
+        // must use the same CoreDevice screenshot service as the input engine.
+        if usesCoreDeviceEngine {
+            guard let data = CoreDeviceScreenshot.shared.take(.jpeg),
+                  let image = UIImage(data: data), let cg = image.cgImage,
+                  cg.width > 16, cg.height > 16 else { return nil }
+            return (image, data)
+        }
         // Fast path: ask the capture side to hand back a JPEG. The
         // default `screenshot()` produces a full-resolution bitmap
         // (~6 MB at 828x1792) that we then copy again; capture and
@@ -307,8 +327,9 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
                   img.cgImage != nil else { return }  // encoder needs CGImage
             fast = img
         }
-        if let img = fast { return (img, nil) }
-        return (shot.image, nil)
+        let image = fast ?? shot.image
+        guard let cg = image.cgImage, cg.width > 16, cg.height > 16 else { return nil }
+        return (image, nil)
     }
 
     private static var lifecycleObserved = false
@@ -330,6 +351,13 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         for (name, label) in events {
             nc.addObserver(forName: name, object: nil, queue: nil) { _ in
                 logBuffer.append("🔄 \(label)")
+                if name == UIApplication.willTerminateNotification {
+                    // Synchronous: nothing runs after this returns.
+                    CoreDeviceInput.shared.setServiceStopped(true)
+                    CoreDeviceInput.releaseAll()
+                    logBuffer.append("🔌 coredevice released at terminate: [\(CoreDeviceInput.shared.heldHandles() ?? "nothing held")]")
+                }
+                if name == UIApplication.didEnterBackgroundNotification { CoreDeviceInput.enteredBackground() }
             }
         }
         // Scene lifecycle (the runner uses scenes).
@@ -391,6 +419,8 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         server?.stop()
         server = nil
         actionHandler = nil
+        CoreDeviceInput.shared.setServiceStopped(true)
+        CoreDeviceInput.releaseAll()
     }
 
     func testStartServer() throws {
@@ -407,15 +437,19 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         // the cap on a cold start, and XCTest responds by exiting the process
         // ("Timed out while enabling automation mode"). Reaching this line proves
         // automation mode is already enabled, so the cap is safe here.
-        QuiescenceDisabler.applyInteractionStateTimeout()
+        if !Self.usesCoreDeviceEngine && uiAutomationReady {
+            QuiescenceDisabler.applyInteractionStateTimeout()
+        }
 
         // Bound each accessibility message to an app. Unbounded, a walk of a
         // large accessibility tree can run for minutes, holding the serial
         // UI queue the whole time. A walk past this now fails fast instead,
         // and the slow-tree paths take over. Set here, after bootstrap, for
         // the same reason as the state timeout above. WebDriverAgent sets it too.
-        let previousAX = ForegroundApp.setAXTimeout(Self.axTimeoutSeconds)
-        Self.logBuffer.append("⏳ AX timeout \(previousAX)s → \(Self.axTimeoutSeconds)s")
+        if !Self.usesCoreDeviceEngine && uiAutomationReady {
+            let previousAX = ForegroundApp.setAXTimeout(Self.axTimeoutSeconds)
+            Self.logBuffer.append("⏳ AX timeout \(previousAX)s → \(Self.axTimeoutSeconds)s")
+        }
 
         // Last-resort exit visibility: register atexit + signal handlers so a
         // silent teardown / kill leaves a trace in the persisted log.
@@ -435,7 +469,11 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
             Self.logBuffer.append("🗂 Logs persist to \(dir)/loopctrl-YYYY-MM-DD.log")
         }
 
-        actionHandler = ActionHandler(app: app)
+        if Self.usesCoreDeviceEngine {
+            actionHandler = CoreDeviceActionHandler()
+        } else if uiAutomationReady {
+            actionHandler = ActionHandler(app: app)
+        }
 
         // Pairing is approved from a notification on the device.
         AuthManager.shared.delegate = self
@@ -491,7 +529,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         URLSchemeHandler.shared.onURLReceived = { [weak self] in
             DispatchQueue.main.async { self?.handlePendingCallbackIfAny() }
         }
-        // All-in-one build: the LoopCtrl screen hands its Start/Stop over as
+        // The LoopCtrl screen hands its Start/Stop over as
         // URLs (+[EarlyURLHook deliverURL:]), which says so here, so a tap acts
         // at once rather than on the next safety-timer tick.
         if EarlyURLHook.isInProcess() {
@@ -556,7 +594,9 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         }
 
         // If launched via loopctrl://start?callback=..., jump back to the caller now.
-        handlePendingCallbackIfAny()
+        // The initial Start was already attempted above. A cancelled prompt
+        // must report that outcome instead of immediately prompting again.
+        handlePendingCallbackIfAny(restartIfStopped: false)
 
         // Background the runner now that the server is listening.
         //
@@ -570,7 +610,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         // curtail the startup work still to be done. A foreground runner gets
         // killed after a while and its UI is an empty XCTest shell, so there is
         // nothing lost by stepping aside once there is something to serve.
-        // In the all-in-one build the "runner" is the LoopCtrl screen itself.
+        // The "runner" is the LoopCtrl screen itself.
         //
         // Not when a start callback is on its way either: opening it already
         // takes the runner out of the foreground, into the app that asked (the
@@ -606,8 +646,8 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         safetyTimer.invalidate()
         // Only reached when keepRunning was set false (stop_server / notification /
         // config restart). If we ever get here unexpectedly, the log shows it.
-        // Never in the all-in-one build: there, returning means XCTest exit()s
-        // LoopCtrl itself, so stopping parks the test instead (stopService).
+        // Returning would mean XCTest exit()s LoopCtrl itself, so stopping
+        // parks the test instead (stopService).
         Self.logBuffer.append("🔁 run loop exited (keepRunning=false)")
     }
 
@@ -616,20 +656,14 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
     /// Whether stopping the service leaves this test running, parked in its
     /// run loop with no listener, instead of ending it.
     ///
-    /// In the two-app setup the test owns a process of its own (the
-    /// LoopCtrlUITests-Runner), so ending it — after which XCTest calls exit()
-    /// — is the cleanest stop there is, and a later `loopctrl://start` simply
-    /// launches the runner afresh.
-    ///
-    /// In the all-in-one build the test runs inside the LoopCtrl app
-    /// (InProcessRunner), and XCTest's exit() takes the app with it: Stop
-    /// looked like a crash. XCTest can also be bootstrapped only once per
-    /// process, so an ended test could not be started again without a
-    /// relaunch. Parking keeps the app on screen and lets `loopctrl://start`
-    /// (the app's Start button) bring the listener back on the same test.
+    /// The test runs inside the LoopCtrl app (InProcessRunner), and XCTest's
+    /// exit() takes the app with it: Stop looked like a crash. XCTest can also
+    /// be bootstrapped only once per process, so an ended test could not be
+    /// started again without a relaunch. Parking keeps the app on screen and
+    /// lets `loopctrl://start` bring the listener back on the same test.
     private var parksWhenStopped: Bool { EarlyURLHook.isInProcess() }
 
-    /// All-in-one build, fallback only: XCTest's bootstrap presses Home on the
+    /// Bootstrap fallback: XCTest's bootstrap presses Home on the
     /// runner, which here is LoopCtrl. InProcessRunner's BootstrapForegroundGuard
     /// keeps that from happening; should LoopCtrl still be in the background
     /// when the test begins, open it again through LaunchServices
@@ -650,10 +684,38 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
     /// Create, wire and start a listener from the persisted settings.
     ///
-    /// Called once when the test begins and, in the all-in-one build, again for
-    /// each start after a stop.
+    /// Called once when the test begins and again for each start after a stop.
     @discardableResult
     private func startService() -> Bool {
+        guard !reacquiringAutomation else { return false }
+        if EarlyURLHook.isInProcess(), !uiAutomationReady, ControlEngine.stored == .auto {
+            let engine = ControlEngine.resolvedForRunner()
+            if engine != ControlEngine.applied {
+                setenv(ControlEngine.environmentKey, engine.rawValue, 1)
+                if engine == .coreDevice {
+                    actionHandler = CoreDeviceActionHandler()
+                } else {
+                    actionHandler = nil
+                }
+                Self.logBuffer.append("🤖 automatic engine rechecked before authorization: \(engine.rawValue)")
+            }
+        }
+        if !Self.usesCoreDeviceEngine && !uiAutomationReady {
+            reacquiringAutomation = true
+            var why: NSString?
+            let ready = AutomationSession.initializeUIAutomation(&why)
+            reacquiringAutomation = false
+            guard ready else {
+                Self.logBuffer.append("🤖 service start cancelled: \(why ?? "UI automation unavailable") — test parked")
+                NotificationCenter.default.post(name: Notification.Name("LoopCtrlServiceStartFailed"), object: nil)
+                return false
+            }
+            uiAutomationReady = true
+            app = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+            actionHandler = ActionHandler(app: app)
+            QuiescenceDisabler.applyInteractionStateTimeout()
+            _ = ForegroundApp.setAXTimeout(Self.axTimeoutSeconds)
+        }
         // Restore persisted preferences (fresh install → local only, ServerPort.defaultPort)
         remoteAccessEnabled = Self.persistedRemoteAccess
         if let asked = URLSchemeHandler.shared.pendingStartPort(), asked != Self.persistedPort {
@@ -670,7 +732,9 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
         defer { wireServerStateChange() }
         do {
+            CoreDeviceInput.resumeService()
             try newServer.start()
+            SilentAudioKeepAlive.shared.start()
             if remoteAccessEnabled {
                 nearbyEnabled = Self.persistedNearby
                 if nearbyEnabled { newServer.startNearby() }
@@ -684,6 +748,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
             return true
         } catch {
             Self.logBuffer.append("🔴 Failed to start server: \(error)")
+            CoreDeviceInput.stopService("server failed to start")
             sendNotification(
                 subtitle: String(format: L10n.t(.serverFailedSubtitle), "\(port)"),
                 body: error.localizedDescription
@@ -694,14 +759,21 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
     /// Stop serving. Every deliberate stop comes here: the loopctrl://stop
     /// URL, the Stop Service action on the status notification, `config{stop_server}`.
-    /// Two-app setup: end the test, as before. All-in-one: drop the listener
-    /// and park (see parksWhenStopped). Main thread.
+    /// Drop the listener and park (see parksWhenStopped). Main thread.
     private func stopService(_ reason: String) {
         Self.logBuffer.append("🛑 \(reason)")
         // Detached first: the listener's own "cancelled" report would otherwise
         // also run the unexpected-stop path in wireServerStateChange.
         server?.onStateChange = nil
         server?.stop()
+        SilentAudioKeepAlive.shared.stop()
+        // Leave no CoreDevice session behind: iOS shows one as "viewing and
+        // controlling this iPhone" and blocks camera and microphone meanwhile.
+        // Refuses new sessions first, so a stream lane's recovery or an RPC
+        // still in flight cannot dial a fresh tunnel behind the teardown; a
+        // watchdog keeps checking while the service stays stopped.
+        ScreenStream.shared.closeAll("service stopped")
+        CoreDeviceInput.stopService(reason)
         announceStopped()
         DispatchQueue.main.async { RemoteLiveActivity.shared.end() }
         guard parksWhenStopped else {
@@ -713,10 +785,11 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         releaseAutomation()
     }
 
-    /// All-in-one, parked: give UI automation back so iOS drops its
+    /// Parked: give UI automation back so iOS drops its
     /// "Automation Running" overlay (see AutomationSession.h). Start takes it
     /// again in `restartParkedService`.
     private func releaseAutomation() {
+        guard !Self.usesCoreDeviceEngine else { return }
         var why: NSString?
         if AutomationSession.releaseAutomation(&why) {
             Self.logBuffer.append("🤖 automation released — the Automation Running overlay should go")
@@ -725,7 +798,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// All-in-one, parked: take automation back if Stop released it, then
+    /// Parked: take automation back if Stop released it, then
     /// listen again. Re-enabling Automation Mode waits on testmanagerd and may
     /// put up the passcode prompt, so it runs off the main thread; the server
     /// starts on the main thread afterwards.
@@ -745,7 +818,10 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
                 self.reacquiringAutomation = false
                 Self.logBuffer.append(ok ? "🤖 automation back\(why.map { " (\($0))" } ?? "")"
                                          : "🤖 couldn't take automation back: \(why ?? "?")")
-                if self.server == nil { self.startService() }
+                if ok && self.server == nil { self.startService() }
+                if !ok {
+                    NotificationCenter.default.post(name: Notification.Name("LoopCtrlServiceStartFailed"), object: nil)
+                }
             }
         }
     }
@@ -872,17 +948,17 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
     /// the outer call is still working on.
     private var isDrainingURLs = false
 
-    private func handlePendingCallbackIfAny() {
+    private func handlePendingCallbackIfAny(restartIfStopped: Bool = true) {
         guard !isDrainingURLs else { return }
         isDrainingURLs = true
         defer { isDrainingURLs = false }
 
         for url in URLSchemeHandler.shared.takeAllPendingURLs() {
-            handleOneURL(url)
+            handleOneURL(url, restartIfStopped: restartIfStopped)
         }
     }
 
-    private func handleOneURL(_ url: URL) {
+    private func handleOneURL(_ url: URL, restartIfStopped: Bool) {
         Self.logBuffer.append("🔗 handling \(url.absoluteString)")
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let items = comps?.queryItems ?? []
@@ -934,9 +1010,9 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
             }
         }
 
-        // All-in-one build, service stopped earlier: start it again on this
+        // Service stopped earlier: start it again on this
         // same test (a second XCTest bootstrap in one process would abort).
-        if parksWhenStopped && server == nil {
+        if restartIfStopped && parksWhenStopped && server == nil {
             Self.logBuffer.append("▶️ loopctrl://start while parked — restarting the service")
             restartParkedService()
         }
@@ -944,7 +1020,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         guard let callbackRaw = items.first(where: { $0.name == "callback" })?.value,
               !callbackRaw.isEmpty,
               let callbackURL = Self.normalizeCallback(callbackRaw) else {
-            Self.logBuffer.append("🔗 loopctrl://start with no callback — server is running")
+            Self.logBuffer.append("🔗 loopctrl://start with no callback — server \(server?.isRunning == true ? "running" : "stopped")")
             return
         }
 
@@ -1166,8 +1242,8 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
             return
         }
 
-        // A status notification left over from before a stop (all-in-one build,
-        // parked): its toggles would bring a listener back behind the user's
+        // A status notification left over from before a stop (parked): its
+        // toggles would bring a listener back behind the user's
         // back. Starting again is LoopCtrl's Start button.
         let serviceActions = [Self.enableRemoteActionID, Self.disableRemoteActionID,
                               Self.enableNearbyActionID, Self.disableNearbyActionID, Self.stopServerActionID]
@@ -1266,7 +1342,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
                 Self.logBuffer.append("Server stopped")
                 guard let self = self else { return }
                 if self.parksWhenStopped {
-                    // All-in-one: the listener failing must not end the test
+                    // The listener failing must not end the test
                     // (and with it the LoopCtrl app). Park; Start retries.
                     DispatchQueue.main.async {
                         guard let srv, self.server === srv else { return }
@@ -1274,6 +1350,8 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
                         srv.stop()
                         self.server = nil
                         self.announceStopped()
+                        ScreenStream.shared.closeAll("listener went down")
+                        CoreDeviceInput.stopService("listener went down")
                         Self.logBuffer.append("⏸ listener went down — test parked; Start restarts it")
                     }
                     return
@@ -1306,6 +1384,28 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         "device_info",
     ]
 
+    /// These methods read CoreDevice's remote AX tree or capture a screenshot.
+    /// Unlike XCUITest they do not touch UIKit's main-thread-only APIs, and
+    /// their connect/handshake can take seconds. Running them on the main
+    /// thread trips the 10s scene-update watchdog when the AX service is slow,
+    /// so keep the CoreDevice implementation on the RPC queue.
+    private static let coreDeviceOffMainMethods: Set<String> = [
+        "page_source", "view_tree", "ui_tree", "find_element", "read_value",
+        "collect", "scroll_to_element", "screenshot", "screen_text",
+        "page", "page_down", "page_up", "scroll", "tap", "double_tap",
+        "long_press", "tap_element", "find_and_tap",
+        // Pure HID sends through CoreDeviceInput (plus the cached screen size):
+        // a drag or gesture sleeps for its whole duration, which on the main
+        // thread would freeze the app for that long.
+        "gesture", "swipe", "drag", "home",
+        // No XCTest geometry here: the CoreDevice engine reads its screen
+        // from a CoreDevice screenshot, the AX root and appservice, which
+        // take seconds over the tunnel (2-7 s measured right after a new
+        // client pairs). On the main thread that froze the LoopCtrl screen
+        // the user had just tapped Allow on.
+        "device_info",
+    ]
+
     /// Methods that bypass the UI queue entirely and run on their own concurrent
     /// queue.
     ///
@@ -1317,6 +1417,9 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
     /// they get their own lane. Every method here must be free of XCUITest APIs.
     private static let nonUIMethods: Set<String> = [
         "config", "reset", "is_locked", "logs", "recent_logs",
+        // The link's own queue serialises it; a dial waits a few seconds at
+        // most and must not sit behind a UI call that is waiting on the link.
+        "coredevice",
         "resolve_app", "search_app", "search_apps",
         "list_apps", "installed_apps",
         // Waits up to a minute; each of its looks hops to the main thread on
@@ -1328,12 +1431,28 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         "snapshot_api",
     ]
 
+    /// CoreDevice only: pure HID sends. Each one ends in `CoreDeviceInput`, which
+    /// serialises on its own queue, and reads nothing from XCTest, the AX tree or
+    /// UIKit — so they run on `inputQueue` instead of behind a slow `page_source`
+    /// or screenshot. `tap` qualifies only with x/y: a tap on an `ax:` ref
+    /// resolves it through the AX walk, which stays on the UI queue.
+    private static let coreDeviceInputMethods: Set<String> = [
+        "tap", "touch", "swipe", "drag", "gesture", "button", "hw_button", "home",
+    ]
+
+    private func usesInputLane(_ method: String, _ params: [String: JSONValue]?) -> Bool {
+        guard actionHandler is CoreDeviceActionHandler,
+              Self.coreDeviceInputMethods.contains(method) else { return false }
+        if method == "tap", params?["ref"]?.stringValue?.hasPrefix("ax:") == true { return false }
+        return true
+    }
+
     /// Compact one-line summary of the most useful params for the request log.
     /// Keeps element_id/x/y/bundle_id/direction/text-length so a crash post-mortem
     /// shows what an action targeted, without dumping the whole payload.
     private static func summarizeParams(_ params: [String: JSONValue]?) -> String {
         guard let params = params, !params.isEmpty else { return "" }
-        let keys = ["element_id", "ref", "bundle_id", "x", "y", "direction", "match", "element_type", "submit"]
+        let keys = ["element_id", "ref", "bundle_id", "x", "y", "direction", "match", "element_type", "submit", "button", "phase"]
         var parts: [String] = []
         for k in keys {
             if let v = params[k] {
@@ -1361,6 +1480,12 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
     /// dispatched from the main thread would deadlock.
     private let batchQueue = DispatchQueue(label: "top.ebato.loopctrl.rpc.batch")
 
+    /// CoreDevice's own serial lane for pure HID input (`coreDeviceInputMethods`):
+    /// touch begin/move/end and every other send keep their order among
+    /// themselves and never wait behind a read on `rpcQueue`. Not main-thread
+    /// bound and never hops there.
+    private let inputQueue = DispatchQueue(label: "top.ebato.loopctrl.rpc.input")
+
     /// Consecutive UI-method timeouts. Reset by any UI method that completes.
     private var uiTimeoutStreak = 0
     /// Set when the breaker trips, so the message can name how long it's been.
@@ -1371,18 +1496,24 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
     /// one fact every later timeout needs — without it a post-mortem has to
     /// reconstruct it from logs, and got it wrong (blamed the calls behind it).
     private var uiInFlight: (method: String, since: TimeInterval)?
+    /// The same for the input lane. Kept apart: each lane is serial, but the
+    /// two run side by side, and one slot would let a finishing tap erase the
+    /// record of a `page_source` still holding the UI queue (and the reverse).
+    private var inputInFlight: (method: String, since: TimeInterval)?
 
-    private func setUIInFlight(_ method: String?) {
+    private func setUIInFlight(_ method: String?, input: Bool = false) {
         uiHealthLock.lock()
-        uiInFlight = method.map { ($0, ProcessInfo.processInfo.systemUptime) }
+        let value = method.map { ($0, ProcessInfo.processInfo.systemUptime) }
+        if input { inputInFlight = value } else { uiInFlight = value }
         uiHealthLock.unlock()
     }
 
-    /// "tap (running 42s)" for the call holding the UI queue, or nil.
-    private func uiInFlightSummary() -> String? {
+    /// "tap (running 42s)" for the call holding the UI queue (or the input
+    /// lane's), or nil.
+    private func uiInFlightSummary(input: Bool = false) -> String? {
         uiHealthLock.lock()
         defer { uiHealthLock.unlock() }
-        guard let f = uiInFlight else { return nil }
+        guard let f = input ? inputInFlight : uiInFlight else { return nil }
         let secs = Int(ProcessInfo.processInfo.systemUptime - f.since)
         return "\(f.method) (running \(secs)s)"
     }
@@ -1487,6 +1618,9 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
             if params?["observe"]?.stringValue != "none" { budget += 15 }
             return min(budget, 300)
         }
+        // Bring LoopCtrl forward, find the sheet's button (tree then OCR, up
+        // to 13 s), wait for the extension and go back: up to ~30 s.
+        if method == "system_broadcast" { return 32 }
         if method == "wait" || method == "wait_for" {
             // As long as it was asked to wait, and a slow last look (OCR).
             let asked = method == "wait"
@@ -1539,9 +1673,15 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
             // Non-UI methods take their own lane so diagnosis and recovery stay
             // available while the serial UI queue is wedged.
             let isUIMethod = !Self.nonUIMethods.contains(method)
+            // The input lane has its own health: it never feeds or trips the UI
+            // breaker (a tap finishing proves nothing about the AX channel) and
+            // a wedged UI queue does not reject it.
+            let inputLane = self.usesInputLane(method, params)
             let queue: DispatchQueue
             if method == "run_steps" {
                 queue = self.batchQueue
+            } else if inputLane {
+                queue = self.inputQueue
             } else {
                 queue = isUIMethod ? self.rpcQueue : self.nonUIQueue
             }
@@ -1549,7 +1689,9 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
             // re-reading `config`) would otherwise fill the very log being
             // read with their own request lines. They still count in timing
             // stats, and a failure is still logged.
+            // Live touch moves arrive at pointer rate; begin/end still log.
             let quiet = method == "logs" || method == "recent_logs"
+                || (method == "touch" && params?["phase"]?.stringValue == "move")
                 || (method == "config" && (params ?? [:]).keys.allSatisfy { $0 == JSONRPCServer.peerSourceParam })
 
             // Circuit breaker: once the UI channel has hung repeatedly, stop
@@ -1557,7 +1699,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
             // one and then likely hang itself, so the queue grows without ever
             // draining. Failing immediately with a recovery hint is strictly
             // better than a client blocking for minutes.
-            if isUIMethod, let tripped = self.uiBreakerMessage() {
+            if isUIMethod, !inputLane, let tripped = self.uiBreakerMessage() {
                 Self.logBuffer.append("⛔️ \(method) rejected — UI channel unhealthy")
                 completion(nil, .serverError(tripped))
                 return
@@ -1578,7 +1720,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
                 let queueMs = max(0, (start - enqueuedAt) * 1000)
                 var result: ([String: JSONValue]?, JSONRPCError?) = (nil, .internalError)
                 started.set(true)
-                if isUIMethod { self.setUIInFlight(method) }
+                if isUIMethod { self.setUIInFlight(method, input: inputLane) }
 
                 // Log the request WITH key params BEFORE running it, so if this
                 // call crashes/hangs the persisted log shows exactly what was
@@ -1595,10 +1737,17 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
                 let work = {
                     if method == "config" {
                         result = self.handleConfig(params)
+                    } else if method == "coredevice" {
+                        result = Self.handleCoreDevice(params)
                     } else if let handler = self.actionHandler {
                         // Touches made now are drawn on viewers' pages as this sender's.
-                        FastActionHandler.actor = params?[JSONRPCServer.actorParam]?.objectValue
-                        defer { FastActionHandler.actor = nil }
+                        // XCTest's FastActionHandler reads it; the CoreDevice handler does
+                        // not, and it is one static shared by every thread, so the input
+                        // lane (running beside the UI queue) leaves it alone.
+                        if !inputLane {
+                            FastActionHandler.actor = params?[JSONRPCServer.actorParam]?.objectValue
+                        }
+                        defer { if !inputLane { FastActionHandler.actor = nil } }
                         let reason = ObjCException.catching {
                             result = handler.dispatch(method: method, params: params)
                         }
@@ -1615,7 +1764,9 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
                 // data/network methods (config, resolve_app, device_info, list_apps,
                 // logs, lock state) run directly on the RPC queue — no reason to
                 // hop to (and potentially block) the main thread for them.
-                if Self.mainThreadMethods.contains(method) && !Thread.isMainThread {
+                let coreDeviceOffMain = (self.actionHandler is CoreDeviceActionHandler)
+                    && Self.coreDeviceOffMainMethods.contains(method)
+                if Self.mainThreadMethods.contains(method) && !Thread.isMainThread && !coreDeviceOffMain {
                     DispatchQueue.main.sync(execute: work)
                 } else {
                     work()
@@ -1625,7 +1776,10 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
                 Self.logBuffer.recordTiming(method: method, ms: ms, ok: result.1 == nil, quiet: quiet, queueMs: queueMs)
                 // Completing at all proves the UI channel is alive, even if the
                 // action itself failed (element not found is a healthy answer).
-                if isUIMethod { self.setUIInFlight(nil); self.noteUISuccess() }
+                if isUIMethod {
+                    self.setUIInFlight(nil, input: inputLane)
+                    if !inputLane { self.noteUISuccess() }
+                }
                 if let err = result.1 { Self.logBuffer.append("← ERR \(method): \(err.message)") }
                 done.signal()
                 replyOnce(result)  // may be a no-op if the watchdog already replied
@@ -1638,9 +1792,9 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
                     // Queued, not hung: this call never started because another
                     // one holds the serial UI queue. It will still run once that
                     // finishes — the caller must know that before retrying.
-                    if isUIMethod, !started.get(), let holder = self.uiInFlightSummary() {
+                    if isUIMethod, !started.get(), let holder = self.uiInFlightSummary(input: inputLane) {
                         Self.logBuffer.append("⏱ TIMEOUT \(method) — still queued behind \(holder)")
-                        self.noteUITimeout(method: method)
+                        if !inputLane { self.noteUITimeout(method: method) }
                         replyOnce((nil, JSONRPCError(code: -32000, message:
                             "\(method) has NOT run yet: it is queued behind \(holder), which is stuck and can't be " +
                             "cancelled. It will still execute once that finishes — do not send it again. " +
@@ -1650,7 +1804,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
                         return
                     }
                     Self.logBuffer.append("⏱ TIMEOUT \(method) (>\(Int(budget))s) — still running in background")
-                    if isUIMethod { self.noteUITimeout(method: method) }
+                    if isUIMethod, !inputLane { self.noteUITimeout(method: method) }
                     replyOnce((nil, JSONRPCError(code: -32000, message:
                         "\(method) exceeded \(Int(budget))s and may still be running on the device. " +
                         "Do NOT blindly retry — the action may have already succeeded. Call logs{text:\"\(method)\"} (an ordinary RPC on the non-UI lane, works even while UI calls are wedged) and look for '⏱ ✓ \(method)'. If UI calls keep timing out, reset rebuilds the accessibility connection.",
@@ -1723,6 +1877,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         CoreDeviceInput.onDebug = { ScreenStream.shared.log($0) }
         CoreDeviceInput.onDisplayStopped = { ScreenStream.shared.displayStopped() }
         CoreDeviceInput.onSessionRecovered = { ScreenStream.shared.upgradeLanes() }
+        CoreDeviceInput.onInputBlocked = { _ in ScreenStream.shared.inputBlockChanged() }
         CoreDeviceInput.onDisplayConfig = { ScreenStream.shared.nativeConfig($0) }
         CoreDeviceInput.onDisplayFrame = { data, keyframe, micros in
             ScreenStream.shared.nativeFrame(data, keyframe: keyframe, micros: micros)
@@ -1743,6 +1898,26 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
 
     // MARK: - Config RPC
 
+    /// `coredevice{action}`: the state of the CoreDevice link ("status", the
+    /// default), or dial it now ("connect"). The same answer whichever engine
+    /// drives the UI: the XCTest engine uses the link for input and the
+    /// device's own picture when it is up.
+    private static func handleCoreDevice(_ params: [String: JSONValue]?) -> ([String: JSONValue]?, JSONRPCError?) {
+        let action = (params?["action"]?.stringValue ?? "status").lowercased()
+        let status: CoreDeviceInput.Status
+        switch action {
+        case "status": status = CoreDeviceInput.shared.status()
+        case "connect": status = CoreDeviceInput.shared.dial()
+        default:
+            return (nil, JSONRPCError(code: -32602, message: "coredevice action must be status or connect", data: nil))
+        }
+        var out = status.json
+        out["connected"] = .bool(status.state == "active")
+        out["engine"] = .string((ControlEngine.applied ?? ControlEngine.resolved()).rawValue)
+        out.merge(CoreDeviceAX.shared.statusJSON) { _, new in new }
+        return (out, nil)
+    }
+
     /// Read (no params) or update basic settings.
     /// Params: {allow_remote_access?: bool, listen_port?: int}
     /// Returns current effective config. Changing settings restarts the server.
@@ -1757,6 +1932,27 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
     }
 
     private func applyConfig(_ params: [String: JSONValue]?) -> ([String: JSONValue]?, JSONRPCError?) {
+        // Engine selection and the no-overlay experiment are debug/owner
+        // controls. The app writes control_engine before a restart; the
+        // release_automation switch exists to prove whether testmanagerd's
+        // background assertion survives releasing Automation Mode.
+        if let raw = params?["control_engine"]?.stringValue {
+            guard let engine = ControlEngine(rawValue: raw) else {
+                return (nil, JSONRPCError(code: -32602,
+                                          message: "control_engine must be auto, coredevice or xctest",
+                                          data: nil))
+            }
+            ControlEngine.stored = engine
+            return (["control_engine": .string(engine.rawValue),
+                     "restart_required": .bool(true)], nil)
+        }
+        if params?["release_automation"]?.boolValue == true {
+            var why: NSString?
+            let released = AutomationSession.releaseAutomation(&why)
+            return (["released": .bool(released),
+                     "why": why.map { .string($0 as String) } ?? .null], nil)
+        }
+
         // Validate everything before changing anything: a request refused
         // half-way must not leave some settings applied and others not.
         let remoteTarget = params?["allow_remote_access"]?.boolValue ?? remoteAccessEnabled
@@ -1786,8 +1982,8 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         }
 
         // Answering pairing requests is the device owner's call, so it is
-        // accepted only from this device: the LoopCtrl app (in-process, or
-        // over loopback in the two-IPA build) or a computer over USB. A client
+        // accepted only from this device: the LoopCtrl app (in-process) or a
+        // computer over USB. A client
         // asking to pair holds no key and cannot reach `config` at all; this
         // keeps an already-paired client on the network from approving others.
         let fromThisDevice = params?[JSONRPCServer.peerSourceParam]?.stringValue == PeerSource.local.rawValue
@@ -2204,7 +2400,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         Self.logBuffer.append(value == "granted"
             ? "🌐 Local Network access: granted"
             : "🚫 Local Network access: denied — LAN clients can still connect in, but nearby discovery "
-              + "cannot advertise. Allow it in Settings › Privacy & Security › Local Network › LoopCtrlUITests-Runner")
+              + "cannot advertise. Allow it in Settings › Privacy & Security › Local Network › LoopCtrl")
         // Granted just now (the prompt was answered): don't make a waiting
         // nearby registration sit out its back-off.
         if value == "granted" { server?.retryNearbyNow() } else { scheduleLocalNetworkRecheck() }
@@ -2288,8 +2484,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
     private static let serverReadyNotifID = "loopctrl.server.ready"
 
     /// Title shared by the service's notifications; what happened goes in the
-    /// subtitle. In the two-app build they come from the runner, whose own name
-    /// iOS shows above them, so the title is what says they are LoopCtrl's.
+    /// subtitle. The title says they are LoopCtrl's.
     private static let notificationTitle = "LoopCtrl"
 
     /// Notification Centre groups by thread: service status and failures in
@@ -2476,7 +2671,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
     }
 
     private func refreshStatusNotification() {
-        // Parked (all-in-one, service stopped): nothing to advertise.
+        // Parked (service stopped): nothing to advertise.
         guard let port = server?.port else { return }
         let sessions = AuthManager.shared.activeSessions.count
         let mins = Int(ProcessInfo.processInfo.systemUptime - Self.serverStartedAt) / 60

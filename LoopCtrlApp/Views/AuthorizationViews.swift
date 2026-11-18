@@ -183,7 +183,6 @@ struct AuthorizationView: View {
     @EnvironmentObject var admin: RunnerAdmin
     @State private var pendingRevoke: RunnerAdmin.Client?
     @State private var confirmRevokeOthers = false
-    @State private var confirmDisconnect = false
 
     var body: some View {
         List {
@@ -223,7 +222,6 @@ struct AuthorizationView: View {
                     }
                     ClientRows(clients: admin.clients,
                                pendingRevoke: $pendingRevoke,
-                               confirmDisconnect: $confirmDisconnect,
                                showsGrantTime: true)
                     if let notice = admin.notice {
                         NoticeLabel(text: notice)
@@ -237,18 +235,11 @@ struct AuthorizationView: View {
                 Section {
                     if !admin.otherClients.isEmpty {
                         Button(role: .destructive) { confirmRevokeOthers = true } label: {
-                            Label(admin.ownSessionID == nil ? L10n.ui(.revokeAll) : L10n.t(.revokeOthers),
+                            Label(L10n.ui(.revokeAll),
                                   systemImage: "person.crop.circle.badge.xmark")
                         }
                     }
-                    if admin.ownSessionID != nil {
-                        Button(role: .destructive) { confirmDisconnect = true } label: {
-                            Label(L10n.t(.disconnectThisApp), systemImage: "personalhotspot.slash")
-                        }
-                    }
                 }
-            } else {
-                Section { RunnerConnectRows() }
             }
         }
         .listStyle(.insetGrouped)
@@ -260,8 +251,7 @@ struct AuthorizationView: View {
         .animation(.default, value: admin.clients)
         .clientConfirmations(admin: admin,
                              pendingRevoke: $pendingRevoke,
-                             confirmRevokeOthers: $confirmRevokeOthers,
-                             confirmDisconnect: $confirmDisconnect)
+                             confirmRevokeOthers: $confirmRevokeOthers)
         .pairingRequestPolling(admin: admin)
     }
 }
@@ -353,11 +343,7 @@ private struct PairingRequestPolling: ViewModifier {
     @ObservedObject var admin: RunnerAdmin
     let active: Bool
 
-    #if LOOPCTRL_ALL_IN_ONE
     private static let interval: UInt64 = 2_000_000_000
-    #else
-    private static let interval: UInt64 = 3_000_000_000
-    #endif
 
     func body(content: Content) -> some View {
         content
@@ -368,7 +354,6 @@ private struct PairingRequestPolling: ViewModifier {
                     try? await Task.sleep(nanoseconds: Self.interval)
                 }
             }
-            #if LOOPCTRL_ALL_IN_ONE
             // The runner shares this process: AuthManager says when a request
             // arrives or is settled, so the card shows at once.
             .onReceive(NotificationCenter.default.publisher(for: AuthManager.pairingRequestsDidChange)
@@ -376,7 +361,6 @@ private struct PairingRequestPolling: ViewModifier {
                 guard active else { return }
                 Task { await admin.loadClients() }
             }
-            #endif
             .onReceive(NotificationCenter.default.publisher(
                 for: UIApplication.didBecomeActiveNotification)) { _ in
                 guard active && admin.isPaired else { return }

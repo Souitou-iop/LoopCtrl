@@ -3,9 +3,8 @@ import Darwin
 import MachO
 import UIKit
 
-/// Starts the XCUITest server inside THIS process — the all-in-one build, where
-/// LoopCtrl.app carries `PlugIns/LoopCtrlUITests.xctest` and there is no separate
-/// runner app. SPIKE: compiles, never run on a device (docs/runner-merge-spike.md).
+/// Starts the XCUITest server inside THIS process: LoopCtrl.app carries
+/// `PlugIns/LoopCtrlUITests.xctest`; there is no separate runner app.
 ///
 /// Why it can work at all: the separate runner is Apple's XCTRunner stub, and
 /// all that stub does when tapped on the Home Screen is (disassembled, Xcode 27):
@@ -83,6 +82,8 @@ enum InProcessRunner {
 
         try loadXCTest()
         setenv(environmentKey, "1", 1)
+        let engine = ControlEngine.resolvedForRunner()
+        setenv(ControlEngine.environmentKey, engine.rawValue, 1)
 
         guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_XCTestMain") else {
             throw Failure.missingSymbol("_XCTestMain")
@@ -92,6 +93,7 @@ enum InProcessRunner {
         let configuration = try makeConfiguration(testBundleURL: bundleURL)
 
         bootstrapped = true
+        MainThreadStallLog.start()
         holdBackgroundTaskUntilTestStarts()
         BootstrapForegroundGuard.arm()
         // Same hand-off as -[_XCTRunnerAppDelegate runTestsInBackground:]: a run
@@ -112,7 +114,7 @@ enum InProcessRunner {
     /// dlopen'ing XCTest pulls in XCTestCore, XCUIAutomation and
     /// XCTAutomationSupport by itself. The test bundle, on the other hand,
     /// links `@rpath/XCTest.framework` and `@rpath/libXCTestSwiftSupport.dylib`,
-    /// which is why the all-in-one target copies XCTRunner's LC_RPATHs.
+    /// which is why the app target copies XCTRunner's LC_RPATHs.
     private static func loadXCTest() throws {
         // The install-name path first: loading the same file again through the
         // cryptex alias could map a second copy of every image.
@@ -147,7 +149,12 @@ enum InProcessRunner {
                 let fn = unsafeBitCast(method_getImplementation(method), to: Fn.self)
                 var error: NSError?
                 if let config = fn(helper, sel, [testBundleURL.path] as NSArray, .standard, false, &error) {
-                    return config.takeUnretainedValue()
+                    let value = config.takeUnretainedValue()
+                    // The bootstrap exits the process if UI authorization is
+                    // cancelled. The parked test initializes UI automation
+                    // explicitly, where failure can leave the app open.
+                    (value as AnyObject).setValue(false, forKey: "initializeForUITesting")
+                    return value
                 }
                 if let error { throw Failure.configuration(error.localizedDescription) }
             }
@@ -159,7 +166,7 @@ enum InProcessRunner {
         }
         let config = cls.init()
         config.setValue(testBundleURL, forKey: "testBundleURL")
-        config.setValue(true, forKey: "initializeForUITesting")
+        config.setValue(false, forKey: "initializeForUITesting")
         config.setValue(true, forKey: "reportActivities")
         return config
     }
@@ -289,11 +296,12 @@ extension InProcessRunner {
 /// `.background` to callers inside XCTest.framework only; everyone else,
 /// UIKit and SwiftUI included, still gets the real state. The original
 /// implementation is put back once the test runs.
-enum BootstrapForegroundGuard {
+@objc(LoopCtrlBootstrapForegroundGuard)
+final class BootstrapForegroundGuard: NSObject {
     private static var original: IMP?
     private static var xctestBase: UnsafeMutableRawPointer?
 
-    static func arm() {
+    @objc static func arm() {
         guard original == nil,
               let method = class_getInstanceMethod(UIApplication.self, #selector(getter: UIApplication.applicationState)) else { return }
         // XCTest.framework itself, not the image _XCTestMain lives in
@@ -328,7 +336,7 @@ enum BootstrapForegroundGuard {
         return nil
     }
 
-    static func disarm() {
+    @objc static func disarm() {
         guard let real = original,
               let method = class_getInstanceMethod(UIApplication.self, #selector(getter: UIApplication.applicationState)) else { return }
         method_setImplementation(method, real)
@@ -347,5 +355,46 @@ enum BootstrapForegroundGuard {
             if info.dli_fbase == base { return true }
         }
         return false
+    }
+}
+
+// MARK: - Main-thread stalls
+
+/// The test shares the main thread with the LoopCtrl screen, so anything it
+/// runs there synchronously freezes the UI. This pings the main queue once a
+/// second from a background queue and logs any reply that took longer than
+/// `threshold`: a freeze becomes a line in the app log with its length.
+enum MainThreadStallLog {
+    private static let queue = DispatchQueue(label: "top.ebato.loopctrl.main-stall", qos: .utility)
+    private static var timer: DispatchSourceTimer?
+    private static var waiting = false
+    private static var sentAt: CFAbsoluteTime = 0
+    private static let threshold: CFAbsoluteTime = 0.5
+
+    static func start() {
+        queue.async {
+            guard timer == nil else { return }
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            t.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
+            t.setEventHandler { ping() }
+            t.resume()
+            timer = t
+        }
+    }
+
+    private static func ping() {
+        guard !waiting else { return }
+        waiting = true
+        sentAt = CFAbsoluteTimeGetCurrent()
+        DispatchQueue.main.async {
+            let replied = CFAbsoluteTimeGetCurrent()
+            queue.async {
+                let stall = replied - sentAt
+                waiting = false
+                if stall > threshold {
+                    loopctrlLog("⚠️ main thread stalled \(Int(stall * 1000)) ms")
+                }
+            }
+        }
     }
 }

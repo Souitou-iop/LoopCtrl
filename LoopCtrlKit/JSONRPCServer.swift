@@ -576,6 +576,7 @@ class JSONRPCServer {
                 "name": NearbyIdentity.name,
                 "protocol_version": RPCMethodRegistry.protocolVersion,
                 "server_version": RPCMethodRegistry.serverVersion,
+                "control_engine": (ControlEngine.applied ?? ControlEngine.resolved()).rawValue,
                 // How this request arrived, so the control page can say so.
                 "via": isRelayed(connection) ? PeerSource.relay.rawValue
                     : (Self.peer(of: connection)?.via ?? PeerSource.other.rawValue),
@@ -649,6 +650,12 @@ class JSONRPCServer {
             sendHTTPData(connection: connection, status: 200,
                          headers: ["Cache-Control": "max-age=86400"],
                          contentType: "image/png", body: RemoteIcon.png)
+
+        // Device Hub chrome renders for the /remote device shell. They are
+        // generated locally from Xcode's DeviceKit bundles; when the folder is
+        // absent the page keeps its CSS shell.
+        case ("GET", let chromePath) where chromePath.hasPrefix("/remote/chrome/"):
+            handleDeviceChrome(path: chromePath, connection: connection)
 
         // Logs can carry sensitive context even redacted. They are GETs that a
         // browser issues directly, so they can't carry an envelope body — they
@@ -1224,7 +1231,10 @@ class JSONRPCServer {
                 data: ["code": .string("paused_by_owner"), "outcome": .string("not_sent"), "retry_safe": .bool(true)])))
             return
         }
-        let controlled = Self.uiMutatingMethods.contains(rpcRequest.method)
+        // A live touch's moves come at pointer rate: they are not separate
+        // actions to log or announce, and only its end shows on screen.
+        let touchPhase = rpcRequest.method == "touch" ? rpcRequest.params?["phase"]?.stringValue : nil
+        let controlled = Self.uiMutatingMethods.contains(rpcRequest.method) && touchPhase != "move"
         var actionID = 0
         var actor: [String: JSONValue] = [:]
         if controlled {
@@ -1289,7 +1299,7 @@ class JSONRPCServer {
             // pipeline to grab an extra keyframe *now* instead of waiting for
             // the next 1/fps tick. Without this, a 2 fps tap can wait up to
             // ~500 ms before the user sees the reaction.
-            if Self.uiMutatingMethods.contains(method) {
+            if Self.uiMutatingMethods.contains(method), touchPhase != "move", touchPhase != "begin" {
                 self?.onRPCUIChanged?()
             }
         }
@@ -1354,7 +1364,7 @@ class JSONRPCServer {
     private static let uiMutatingMethods: Set<String> = [
         "tap", "double_tap", "long_press", "swipe", "drag", "gesture", "drag_up", "drag_down",
         "drag_move", "scroll", "scroll_to_element", "tap_element", "find_and_tap", "page", "collect",
-        "type", "clear_text", "home", "lock", "unlock", "power", "power_button", "action_button", "action", "volume",
+        "type", "clear_text", "home", "lock", "unlock", "power", "power_button", "action_button", "action", "volume", "button", "touch",
         "rotate", "app_switcher", "notification_center", "control_center",
         "launch_app", "activate_app", "terminate_app", "open_url",
     ]
@@ -1405,6 +1415,29 @@ class JSONRPCServer {
     /// any the caller sent): `{tok, kind, id}`, for the runner to tag the
     /// touches it makes with (docs/remote-control.md, "Actions on screen").
     static let actorParam = "_actor"
+
+    /// Serve a locally rendered Device Hub chrome PNG from the app bundle.
+    /// The folder reference keeps the files under `DeviceChrome/`; older
+    /// builds that flattened resources are handled by the root lookup.
+    private func handleDeviceChrome(path: String, connection: NWConnection) {
+        let name = (path as NSString).lastPathComponent
+        guard name.hasSuffix(".png"), !name.contains("..") else {
+            sendHTTPResponse(connection: connection, status: 404, body: "Not Found")
+            return
+        }
+        let candidates = [
+            Bundle.main.url(forResource: name, withExtension: nil, subdirectory: "DeviceChrome"),
+            Bundle.main.url(forResource: name, withExtension: nil),
+        ].compactMap { $0 }
+        guard let url = candidates.first(where: { FileManager.default.fileExists(atPath: $0.path) }),
+              let data = try? Data(contentsOf: url) else {
+            sendHTTPResponse(connection: connection, status: 404, body: "Not Found")
+            return
+        }
+        sendHTTPData(connection: connection, status: 200,
+                     headers: ["Cache-Control": "public, max-age=86400"],
+                     contentType: "image/png", body: data)
+    }
 
     /// Send a response whose body is raw bytes.
     ///

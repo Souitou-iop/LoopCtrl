@@ -57,7 +57,7 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "gesture",
-            description: "Several fingers at once, each along its own path: a drag that follows a real path (curves, pauses), a pinch, a hold with two to five fingers. fingers is a list of paths; each path is [{x, y, t}, …] in POINTS, t in seconds from the start (non-decreasing, at most 10). A finger touches down at its first point and lifts at its last; a finger whose points stay put is a hold. Every point is checked against the screen before anything is sent.",
+            description: "Several fingers at once, each along its own path: a drag that follows a real path (curves, pauses), a pinch, a hold with two to five fingers. fingers is a list of paths; each path is [{x, y, t}, …] in POINTS, t in seconds from the start (non-decreasing, at most 10). A finger touches down at its first point and lifts at its last; a finger whose points stay put is a hold. Points are interface points (the screenshot's space); CoreDevice takes `space:\"display\"` for the portrait panel's. Every point is checked against the screen before anything is sent.",
             params: [
                 RPCParamDef(name: "fingers", type: "array", required: true, description: "1–5 paths of 1–400 points each: [[{x, y, t}, …], …]"),
                 RPCParamDef(name: "manual", type: "boolean", required: false, description: "From a person driving the live screen (the /remote page)."),
@@ -79,11 +79,20 @@ struct RPCMethodRegistry {
             name: "device_info",
             description: "Get device name, model, OS version, the coordinate space (point size for tap/swipe, pixel size for screenshots, scale), AND the server's identity: server_version, protocol_version, and a capabilities array — so ONE device_info call gives you both the device and what this server supports (no separate /schema fetch for feature detection). CALL THIS FIRST before any coordinate-based action.",
             params: [],
-            returns: "Object with point_width/point_height (tap space), pixel_width/pixel_height (screenshot space), scale, a 'hint' string, plus server_version (semver), protocol_version (int), capabilities (array of feature tags, e.g. envelope_v1, stream_ticket, find_element_ref, clear_text, page, stop_server), skill_version + skill_update_hint (if the device's skill_version is newer than your SKILL.md frontmatter, update before anything else — the hint has the commands), and a 'system' object of live health: thermal_state, low_power_mode, total_memory_mb, processor_count, process_memory_mb, process_cpu_percent, system_free_memory_mb?, disk_total_mb, disk_free_mb, disk_available_now_mb, disk_used_percent, battery_percent?, battery_state?. Keys the sandbox refuses are absent rather than zero. NOTE: process_cpu_percent is THIS runner's usage (can exceed 100% across cores), not system-wide — iOS does not expose global CPU. disk_free_mb matches what Settings shows (counts purgeable space); disk_available_now_mb is the stricter figure."
+            returns: "Object with point_width/point_height (tap space), pixel_width/pixel_height (screenshot space), scale, a 'hint' string, plus server_version (semver), protocol_version (int), capabilities (array of feature tags, e.g. envelope_v1, stream_ticket, find_element_ref, clear_text, page, stop_server), actions (map of method name → boolean; false means this engine/device cannot run it), action_reasons (why an action is false), skill_version + skill_update_hint (if the device's skill_version is newer than your SKILL.md frontmatter, update before anything else — the hint has the commands), and a 'system' object of live health: thermal_state, low_power_mode, total_memory_mb, processor_count, process_memory_mb, process_cpu_percent, system_free_memory_mb?, disk_total_mb, disk_free_mb, disk_available_now_mb, disk_used_percent, battery_percent?, battery_state?. Keys the sandbox refuses are absent rather than zero. NOTE: process_cpu_percent is THIS runner's usage (can exceed 100% across cores), not system-wide — iOS does not expose global CPU. disk_free_mb matches what Settings shows (counts purgeable space); disk_available_now_mb is the stricter figure."
+        ),
+        RPCMethodDef(
+            name: "ax_probe",
+            description: "Read the on-device accessibility tree through CoreDevice's remoteAXService (the same service Xcode's Device Hub uses). This is the no-XCTest path: it does not enable Automation Mode and does not show the Automation Running overlay. Returns elements with frames in POINTS. Used to verify the no-overlay engine; prefer page_source for normal agent work.",
+            params: [
+                RPCParamDef(name: "max_elements", type: "number", required: false, description: "Max elements to walk (default 600)"),
+                RPCParamDef(name: "budget_ms", type: "number", required: false, description: "Walk budget in milliseconds (default 4000)"),
+            ],
+            returns: "{source:'coredevice-ax', count, truncated, truncated_reason?, elements:[{pid, object_id (decimal string: ids use 64 bits), parent, depth, type, role, label, value, identifier, placeholder, value_description, x, y, width, height, has_frame, is_element, enabled, selected, focused, visible, remote, remote_pid, children}], timing_ms}"
         ),
         RPCMethodDef(
             name: "page_source",
-            description: "Inspect the current UI: returns the accessibility/view hierarchy as text (element types, labels, identifiers, frames in POINTS). Use it to UNDERSTAND layout — NOT as your locate-and-tap loop. To act on a control you already know by label, do NOT read its frame and tap x,y; call find_element{element_id:<label>} → tap{ref} (a ref survives scroll/animation, needs no coordinate math, and no re-read to re-derive coords). Reserve coordinate taps for elements with no usable label. On rich pages the full tree is large and the first call after a launch can be slow while the UI settles — scope it: filter returns only matching nodes+ancestors (also great for HARVESTING repeated data — filter by a substring common to the values you want), max_elements caps the count. 2000-node cap by default (truncated:true when hit); on a long recycling list pass visible_only:true to return just the on-screen rows. Use screenshot only when an element is missing here or you need visual detail.",
+            description: "Inspect the current UI: returns the accessibility/view hierarchy as text (element types, labels, identifiers, frames in POINTS). Use it to UNDERSTAND layout — NOT as your locate-and-tap loop. To act on a control you already know by label, do NOT read its frame and tap x,y; call find_element{element_id:<label>} → tap{ref} (a ref survives scroll/animation, needs no coordinate math, and no re-read to re-derive coords). Reserve coordinate taps for elements with no usable label. On rich pages the full tree is large and the first call after a launch can be slow while the UI settles — scope it: filter returns only matching nodes+ancestors (also great for HARVESTING repeated data — filter by a substring common to the values you want), max_elements caps the count. 2000-node cap by default (truncated:true when hit; on CoreDevice also when the walk ran out of time or a request failed, with truncated_reason, and the nodes read so far are returned); on a long recycling list pass visible_only:true to return just the on-screen rows. Use screenshot only when an element is missing here or you need visual detail.",
             params: [
                 RPCParamDef(name: "bundle_id", type: "string", required: false, description: "Inspect this app's tree; omit for the detected foreground app"),
                 RPCParamDef(name: "filter", type: "object", required: false, description: "Return only matching nodes + their ancestors. {label:'<substring>'} (label/value substring, case-insensitive), {type:'button'} (element type), or {text:'<substring>'} (label+value+id substring). Also the cheapest way to HARVEST repeated data — filter by a substring common to the values you want, far easier than parsing the whole tree."),
@@ -133,7 +142,7 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "tap",
-            description: "Tap either by a stable 'ref' (from find_element/scroll_to_element — RECOMMENDED, re-resolves the live element and won't drift) OR by x,y coordinates in POINTS. If reading from a screenshot, convert: point = pixel / scale. Out-of-range coords return the valid range. Bottom tab bars sit just above the home-indicator safe area.",
+            description: "Tap either by a stable 'ref' (from find_element/scroll_to_element — RECOMMENDED, re-resolves the live element and won't drift) OR by x,y coordinates in POINTS of the interface, i.e. of the screenshot (point = pixel / scale), whatever way the phone is turned. CoreDevice engine: `space:\"display\"` sends x,y in the fixed portrait panel's points instead (what a live screen's pointer knows; capability `input_space`). Out-of-range coords return the valid range. Bottom tab bars sit just above the home-indicator safe area.",
             params: [
                 RPCParamDef(name: "manual", type: "boolean", required: false, description: "For a person driving the live screen (the /remote page): skip the agent safety checks (system alert, what is under the point, anti-bot, same page) and send the touch at once. Agents: leave it out."),
                 RPCParamDef(name: "settle", type: "boolean", required: false, description: "Default true: after the action, wait until the screen stops changing (compares low-res frames; up to settle_timeout) and report it in `settle`. false = return right after the action."),
@@ -297,12 +306,12 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "rotate",
-            description: "Turn the phone. Without orientation, switches between portrait and landscape. The app in front decides whether its interface turns (most iPhones' Home Screen doesn't); the reply gives the screen size afterwards, and every coordinate after it is in that orientation.",
+            description: "Turn the DEVICE (as Device Hub's rotate does). Without orientation, switches between portrait and landscape. The app in front decides whether its interface turns (the iPhone Home Screen never does): `orientation` is the interface (what screenshot shows, and the space tap/swipe/drag/gesture/touch coordinates are in), `device_orientation` is what the phone itself reports. The steps are planned from the device's last reply, each step's reply is read back, and the reply reports what the device said last (`rotated` = the device reached the request, `interface_turned` = the app followed, `verified:false` = nothing was sent because the last reply already said so). The device has no orientation query: a turn made by someone else is not seen until the next rotate.",
             params: [
                 RPCParamDef(name: "orientation", type: "string", required: false, description: "portrait, landscape_left, landscape_right or portrait_upside_down"),
                 RPCParamDef(name: "manual", type: "boolean", required: false, description: "From a person at the /remote page."),
             ],
-            returns: "{message, orientation, point_width, point_height}"
+            returns: "{message, orientation, device_orientation, rotated, interface_turned, verified, steps, point_width, point_height, display_width, display_height}"
         ),
         RPCMethodDef(
             name: "lock",
@@ -345,6 +354,42 @@ struct RPCMethodRegistry {
                 RPCParamDef(name: "direction", type: "string", required: true, description: "'up' or 'down'"),
             ],
             returns: "{message, direction, outcome}"
+        ),
+        RPCMethodDef(
+            name: "coredevice",
+            description: "The CoreDevice link (real HID input, the device's own display stream, the accessibility tree): its state, or dial it now. action 'connect' ignores the failure cooldown and reports what the dial came to. On cellular data without Wi-Fi a new dial is refused by iOS (cellular_blocked): with the loopback VPN already on, turn cellular data off, connect, turn it back on — a session that is up survives.",
+            params: [
+                RPCParamDef(name: "action", type: "string", required: false, description: "'status' (default) or 'connect'"),
+            ],
+            returns: "{state, input, connected, engine, reason?, cellular_blocked?, cellular_only?}"
+        ),
+        RPCMethodDef(
+            name: "system_broadcast",
+            description: "iOS screen sharing (ReplayKit) for LoopCtrl's broadcast extension, the smoothest live-video source. 'start' brings LoopCtrl to the front, opens the system sharing sheet, taps its start button and returns to the app that was in front (~3-6 s; iOS shows the red recording indicator while it runs). 'stop' ends it; the stream falls back to the device display stream or screenshots. For the live page's video only: agents do not need it to read or drive the screen.",
+            params: [
+                RPCParamDef(name: "action", type: "string", required: false, description: "'status' (default), 'start' or 'stop'"),
+            ],
+            returns: "{running, source?, returned_to?, message?}"
+        ),
+        RPCMethodDef(
+            name: "button",
+            description: "One button on the phone's frame, pressed the way a finger does it. phase 'press' (default) is a whole press of `duration` seconds. With the `button_phases` capability (CoreDevice engine) phase 'down' puts the button down and 'up' releases it, so a hold lasts exactly as long as the caller holds and two buttons can be down together; a button left down is released by the device after 6 s (2.5 s for Side + volume, short of Emergency SOS). 'brightness_up' / 'brightness_down' are the Display Brightness keys (HID Consumer 0x6F / 0x70, `brightness_keys` capability; whether iOS honours them from this HID path is unverified on hardware). 'mute' (alias 'ring_silent') is the Ring/Silent switch (HID 0x0B / 0x2E, `ring_switch` capability on phones that have one; allowed on any phone): phase 'down' = Silent, 'up' = Ring, each one event that stays put (no 6 s release), 'press' = a short down+up for a toggle reading. The XCTest engine only does 'press' for these. Mute semantics are unverified on hardware.",
+            params: [
+                RPCParamDef(name: "button", type: "string", required: true, description: "'power', 'volume_up', 'volume_down', 'action', 'home', 'mute' (or 'ring_silent'), 'brightness_up' or 'brightness_down'"),
+                RPCParamDef(name: "phase", type: "string", required: false, description: "'press' (default), 'down' or 'up'"),
+                RPCParamDef(name: "duration", type: "number", required: false, description: "Hold in seconds for phase 'press' (default 0.03)"),
+            ],
+            returns: "{button, phase, outcome, backend?, released?}"
+        ),
+        RPCMethodDef(
+            name: "touch",
+            description: "One finger driven as it happens, for a live screen: phase 'begin' puts it down at x/y, 'move' follows it, 'end' lifts it (a touch that never moved gets a tap's one-point nudge first), 'cancel' lifts it where it is. Points are interface points like tap (`space:\"display\"` for the portrait panel's; the frame is fixed at 'begin'). Send the phases of one touch strictly in order, one request at a time. A touch with no event for 3 s is lifted by the device, so keep sending a 'move' (the same point is fine) at least every second while holding still. Needs the `touch_stream` capability (CoreDevice engine).",
+            params: [
+                RPCParamDef(name: "phase", type: "string", required: true, description: "'begin', 'move', 'end' or 'cancel'"),
+                RPCParamDef(name: "x", type: "number", required: false, description: "Screen x in points (required for begin and move)"),
+                RPCParamDef(name: "y", type: "number", required: false, description: "Screen y in points (required for begin and move)"),
+            ],
+            returns: "{phase, outcome, backend}"
         ),
         RPCMethodDef(
             name: "clipboard",
@@ -487,7 +532,7 @@ struct RPCMethodRegistry {
         ),
         RPCMethodDef(
             name: "drag",
-            description: "Drag between two points. Endpoints may be coordinates (from_x/from_y/to_x/to_y in POINTS) OR element refs (from_ref/to_ref, which resolve to the element center). Use for reordering/sliders; for a simple scroll flick use swipe.",
+            description: "Drag between two points. Endpoints may be coordinates (from_x/from_y/to_x/to_y in POINTS) OR element refs (from_ref/to_ref, which resolve to the element center). Use for reordering/sliders; for a simple scroll flick use swipe. Coordinates are interface points like tap (`space:\"display\"` on CoreDevice).",
             params: [
                 RPCParamDef(name: "manual", type: "boolean", required: false, description: "For a person driving the live screen (the /remote page): skip the agent safety checks (system alert, what is under the point, anti-bot, same page) and send the touch at once. Agents: leave it out."),
                 RPCParamDef(name: "settle", type: "boolean", required: false, description: "Default true: after the action, wait until the screen stops changing (compares low-res frames; up to settle_timeout) and report it in `settle`. false = return right after the action."),
@@ -563,7 +608,7 @@ struct RPCMethodRegistry {
     /// release that added the encrypted auth channel plus the docs/Skill,
     /// clear-text, page-source, and reliability improvements. Single source of
     /// truth for /schema AND device_info.
-    static let serverVersion = "1.98.14"
+    static let serverVersion = "1.98.44"
 
     /// When this binary was built, as "YYYY-MM-DD HH:MM".
     ///
@@ -607,12 +652,17 @@ struct RPCMethodRegistry {
         "cli_binary",          // GET /skill/clients/cli — static aarch64-musl client
         "nearby_discovery",    // Bonjour over peer-to-peer Wi-Fi (AWDL) on port+1, when turned on
         "volume_buttons",      // volume{direction} — XCUIDevice's public volume buttons
+        "brightness_keys",     // button{button:'brightness_up'|'brightness_down'} — Display Brightness HID keys (unverified on hardware)
         "clipboard",           // clipboard{action:'get'|'set'} — the phone's system pasteboard
         "keep_awake",          // keep_awake{seconds} — F13 HID beats, private XCDeviceEvent
         "system_screenshot",   // system_screenshot — Consumer Snapshot key
         "wait_for",            // wait_for{present,absent,foreground}: several conditions polled on the device in one call
         "run_steps",           // run_steps{steps}: a whole client `run` batch consumed on the device in one call
         "action_observe",      // actions accept observe:'visible'|'compact' — the reply carries the settled screen (compact strips frames)
+        "coredevice_link",     // coredevice{action:'status'|'connect'} — the CoreDevice link's state, and an explicit dial
+        "button",              // button{button, phase:'press'} — one frame button by name (down/up phases: `button_phases`, CoreDevice only)
+        "input_space",         // tap/swipe/drag/gesture/touch accept space:'display' — the portrait panel's points (CoreDevice only); default is the interface, as screenshot shows it
+        "touch_stream",        // touch{phase:'begin'|'move'|'end'|'cancel', x, y} — one finger driven live (CoreDevice only)
         "quiet_window",        // actions accept quiet_window — explicit settle override for pages whose timing the caller knows
     ]
 

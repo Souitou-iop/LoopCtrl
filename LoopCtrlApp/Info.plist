@@ -18,6 +18,10 @@
 		<string>zh-Hans</string>
 		<string>zh-Hant</string>
 	</array>
+	<!-- The remote-control Live Activity (LoopCtrlLiveActivity), started by
+	     the in-process runner. -->
+	<key>NSSupportsLiveActivities</key>
+	<true/>
 	<key>LoopCtrlDDIMirrors</key>
 	<array/>
 	<key>CFBundleURLTypes</key>
@@ -30,6 +34,25 @@
 				<string>loopctrl-app</string>
 			</array>
 		</dict>
+		<!-- The app is also the runner, so it answers loopctrl:// (start/stop
+		     and the callbacks clients use) instead of a separate XCTest runner. -->
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>top.ebato.loopctrl</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>loopctrl</string>
+			</array>
+		</dict>
+	</array>
+	<!-- The same background mode every XCUITest runner app declares.
+	     Keeps the process alive while it serves from the background; the test
+	     also gets testmanagerd's per-pid background assertion, which does not
+	     depend on this key, but nothing so far has run without it. -->
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>continuous</string>
+		<string>audio</string>
 	</array>
 	<!-- Pairing files can be shared to LoopCtrl ("Open in" / share sheet) from
 	     Files, Mail, AirDrop or a chat app, for when the in-app picker cannot
@@ -95,6 +118,8 @@
 		<string>stikjit</string>
 		<string>localdevvpn</string>
 		<string>shadowrocket</string>
+		<string>surge</string>
+		<string>loon</string>
 	</array>
 </dict>
 </plist>

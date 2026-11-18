@@ -1,56 +1,12 @@
 import SwiftUI
 import UIKit
 
-// MARK: - Connecting
-
-/// List rows shown in place of runner data until this app holds a key: what
-/// the one-time approval is for, and the button that asks for it.
-struct RunnerConnectRows: View {
-    @EnvironmentObject var admin: RunnerAdmin
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label {
-                Text(L10n.t(.connectRunnerBody))
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } icon: {
-                Image(systemName: "person.badge.key")
-                    .foregroundColor(.accentColor)
-            }
-            Button {
-                Task { await admin.connect() }
-            } label: {
-                if admin.pairing {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text(L10n.t(.waitingApproval))
-                    }
-                    .frame(maxWidth: .infinity)
-                } else {
-                    Label(L10n.t(.connectButton), systemImage: "link")
-                        .frame(maxWidth: .infinity)
-                }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.large)
-            .disabled(admin.pairing)
-            if let notice = admin.notice {
-                NoticeLabel(text: notice)
-            }
-        }
-        .padding(.vertical, 6)
-    }
-}
-
 // MARK: - Clients
 
 /// One client holding a key: where it last came from, how recently, and —
 /// in its context menu — when it was paired and its session id.
 struct ClientRow: View {
     let client: RunnerAdmin.Client
-    let isSelf: Bool
     /// A second line with when it was paired (the authorization page).
     var showsGrantTime = false
 
@@ -94,13 +50,6 @@ struct ClientRow: View {
                 HStack(spacing: 6) {
                     Text(client.name)
                         .lineLimit(1)
-                    if isSelf {
-                        Text(L10n.t(.thisApp))
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(Capsule().fill(Color.accentColor.opacity(0.15)))
-                            .foregroundColor(.accentColor)
-                    }
                 }
                 Text(subtitle)
                     .font(.caption)
@@ -225,35 +174,21 @@ enum SourceStyle {
 /// disconnecting this app both go through the confirmations of
 /// `clientConfirmations`.
 struct ClientRows: View {
-    @EnvironmentObject var admin: RunnerAdmin
     let clients: [RunnerAdmin.Client]
     @Binding var pendingRevoke: RunnerAdmin.Client?
-    @Binding var confirmDisconnect: Bool
     var showsGrantTime = false
 
     var body: some View {
         ForEach(clients) { client in
-            let isSelf = client.id == admin.ownSessionID
-            let row = ClientRow(client: client, isSelf: isSelf, showsGrantTime: showsGrantTime)
+            let row = ClientRow(client: client, showsGrantTime: showsGrantTime)
             row
                 .swipeActions {
-                    if isSelf {
-                        Button(L10n.t(.disconnectThisApp)) { confirmDisconnect = true }
-                            .tint(.gray)
-                    } else {
-                        Button(L10n.t(.revokeButton), role: .destructive) { pendingRevoke = client }
-                    }
+                    Button(L10n.t(.revokeButton), role: .destructive) { pendingRevoke = client }
                 }
                 .contextMenu {
                     Section { row.details }
-                    if isSelf {
-                        Button(role: .destructive) { confirmDisconnect = true } label: {
-                            Label(L10n.t(.disconnectThisApp), systemImage: "personalhotspot.slash")
-                        }
-                    } else {
-                        Button(role: .destructive) { pendingRevoke = client } label: {
-                            Label(L10n.t(.revokeButton), systemImage: "xmark.circle")
-                        }
+                    Button(role: .destructive) { pendingRevoke = client } label: {
+                        Label(L10n.t(.revokeButton), systemImage: "xmark.circle")
                     }
                 }
         }
@@ -269,8 +204,7 @@ extension View {
     /// row — and one attached to a row is not shown after a swipe.
     func clientConfirmations(admin: RunnerAdmin,
                              pendingRevoke: Binding<RunnerAdmin.Client?>,
-                             confirmRevokeOthers: Binding<Bool>,
-                             confirmDisconnect: Binding<Bool>) -> some View {
+                             confirmRevokeOthers: Binding<Bool>) -> some View {
         self
             .alert(String(format: L10n.t(.revokeConfirmTitle), pendingRevoke.wrappedValue?.name ?? ""),
                    isPresented: Binding(get: { pendingRevoke.wrappedValue != nil },
@@ -291,14 +225,6 @@ extension View {
                 }
             } message: {
                 Text(L10n.t(.revokeConfirmBody))
-            }
-            .alert(L10n.t(.disconnectThisApp), isPresented: confirmDisconnect) {
-                Button(L10n.t(.cancelButton), role: .cancel) {}
-                Button(L10n.t(.disconnectThisApp), role: .destructive) {
-                    Task { await admin.disconnect() }
-                }
-            } message: {
-                Text(L10n.t(.disconnectConfirmBody))
             }
     }
 }
@@ -409,9 +335,6 @@ struct RunnerLogsView: View {
                                 .background(.bar)
                         }
                     }
-            } else {
-                List { Section { RunnerConnectRows() } }
-                    .listStyle(.insetGrouped)
             }
         }
         .navigationTitle(L10n.t(.runnerLogs))
@@ -453,8 +376,7 @@ struct RunnerLogsView: View {
         .sheet(item: $shareItem) { item in ShareSheet(items: [item.text]) }
         // Pull on entry, then keep pulling while the screen is visible. `.task`
         // is cancelled when the view goes away, which ends the polling.
-        .task(id: admin.isPaired) {
-            guard admin.isPaired else { return }
+        .task {
             await admin.loadLogs()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: Self.pollInterval)

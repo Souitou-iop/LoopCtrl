@@ -39,6 +39,17 @@ struct RemoteInvite: Equatable {
     let spkiPin: Data?
     /// When the code stops working, if the invite says.
     let expiresAt: Date?
+    /// Cloudflare Access service token for a relay published behind Access
+    /// (`CF-Access-Client-Id` / `-Secret`). Nil for every other relay. Typed in
+    /// by hand or carried by a private invite link (`cf_id`, `cf_secret`); the
+    /// phone keeps it in the Keychain, never in the connection record.
+    var accessClientID: String? = nil
+    var accessClientSecret: String? = nil
+
+    /// The headers that carry the Access token, empty when there is none.
+    var accessHeaders: [String: String] {
+        RemoteAccessToken.headers(id: accessClientID, secret: accessClientSecret)
+    }
 
     /// "relay.example.com", "relay.example.com:8443" or "example.com/relay".
     var serverDisplay: String { Self.serverName(serverURL) }
@@ -76,6 +87,10 @@ struct RemoteInvite: Equatable {
         }
         if let spkiPin { items.append(URLQueryItem(name: "pin", value: Self.base64url(spkiPin))) }
         if let expiresAt { items.append(URLQueryItem(name: "exp", value: String(Int(expiresAt.timeIntervalSince1970)))) }
+        if let accessClientID, let accessClientSecret {
+            items.append(URLQueryItem(name: "cf_id", value: accessClientID))
+            items.append(URLQueryItem(name: "cf_secret", value: accessClientSecret))
+        }
         c.queryItems = items
         return c.url!
     }
@@ -94,6 +109,9 @@ struct RemoteInvite: Equatable {
         /// on screen is too short to bind anything to).
         case invalidOperator
         case invalidPin
+        /// The Cloudflare Access client ID or secret is missing one half or
+        /// holds characters that can't go in a header.
+        case invalidAccessToken
         case expired
     }
 
@@ -112,12 +130,24 @@ struct RemoteInvite: Equatable {
     }
 
     /// The server address and code a person typed in.
-    static func manual(server: String, code: String, now: Date = Date(),
-                       allowInsecureLoopback: Bool = false) throws -> RemoteInvite {
+    static func manual(server: String, code: String, accessClientID: String = "", accessClientSecret: String = "",
+                       now: Date = Date(), allowInsecureLoopback: Bool = false) throws -> RemoteInvite {
         guard !server.trimmingCharacters(in: .whitespaces).isEmpty else { throw ParseError.missingServer }
         guard !code.trimmingCharacters(in: .whitespaces).isEmpty else { throw ParseError.missingCode }
-        return try make(version: currentVersion, server: server, code: code, op: nil, pin: nil, exp: nil,
-                        now: now, allowInsecureLoopback: allowInsecureLoopback)
+        var invite = try make(version: currentVersion, server: server, code: code, op: nil, pin: nil, exp: nil,
+                              now: now, allowInsecureLoopback: allowInsecureLoopback)
+        try invite.setAccess(id: accessClientID, secret: accessClientSecret)
+        return invite
+    }
+
+    /// Both halves or neither: a token with one half missing can't work.
+    private mutating func setAccess(id: String?, secret: String?) throws {
+        let id = id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let secret = secret?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if id.isEmpty && secret.isEmpty { return }
+        guard RemoteAccessToken.isValid(id: id, secret: secret) else { throw ParseError.invalidAccessToken }
+        accessClientID = id
+        accessClientSecret = secret
     }
 
     private static func firstLink(in text: String) -> URLComponents? {
@@ -150,8 +180,10 @@ struct RemoteInvite: Equatable {
         guard version == currentVersion else { throw ParseError.unsupportedVersion(version) }
         guard let server = q["server"], !server.isEmpty else { throw ParseError.missingServer }
         guard let code = q["code"], !code.isEmpty else { throw ParseError.missingCode }
-        return try make(version: version, server: server, code: code, op: q["op"], pin: q["pin"],
-                        exp: q["exp"], now: now, allowInsecureLoopback: allowInsecureLoopback)
+        var invite = try make(version: version, server: server, code: code, op: q["op"], pin: q["pin"],
+                              exp: q["exp"], now: now, allowInsecureLoopback: allowInsecureLoopback)
+        try invite.setAccess(id: q["cf_id"], secret: q["cf_secret"])
+        return invite
     }
 
     /// 「… 服务器 relay.example.com · 连接码 7K3M-9QX2 …」 and its English and
@@ -321,5 +353,21 @@ struct RemoteInvite: Equatable {
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
+    }
+}
+
+/// Cloudflare Access service token: the pair of headers a relay behind Access
+/// wants on every request (HTTP and the tunnel's WebSocket upgrade alike).
+enum RemoteAccessToken {
+    static func isValid(id: String, secret: String) -> Bool {
+        func ok(_ s: String) -> Bool {
+            !s.isEmpty && s.count <= 256 && s.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || "-._~".contains($0)) }
+        }
+        return ok(id) && ok(secret)
+    }
+
+    static func headers(id: String?, secret: String?) -> [String: String] {
+        guard let id, let secret, isValid(id: id, secret: secret) else { return [:] }
+        return ["CF-Access-Client-Id": id, "CF-Access-Client-Secret": secret]
     }
 }

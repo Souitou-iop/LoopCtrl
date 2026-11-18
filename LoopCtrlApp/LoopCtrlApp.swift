@@ -34,6 +34,9 @@ struct LoopCtrlApp: App {
             .environmentObject(appState)
             .environmentObject(runnerAdmin)
             .environmentObject(remote)
+            // The system broadcast's picker, pressed by the home row or by the
+            // runner (`system_broadcast`), whatever screen is up.
+            .background(BroadcastPickerHost().frame(width: 1, height: 1).opacity(0.01).allowsHitTesting(false))
             .sheet(item: $appState.pendingAuthRequest) { request in
                 AuthRequestView(request: request)
                     .environmentObject(appState)
@@ -47,13 +50,11 @@ struct LoopCtrlApp: App {
                     remote.receive(link: url)
                     return
                 }
-                #if LOOPCTRL_ALL_IN_ONE
-                // loopctrl:// belongs to this app now that it is also the runner.
+                // loopctrl:// belongs to this app: it is also the runner.
                 if url.scheme?.lowercased() == "loopctrl" {
                     InProcessRunner.handle(url)
                     return
                 }
-                #endif
                 guard url.isFileURL else { return }
                 let name = url.lastPathComponent
                 do {

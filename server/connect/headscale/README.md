@@ -2,6 +2,8 @@
 
 Templates for LoopCtrl's tailnet connection method. The full guide is
 [docs/self-host-headscale.md](../../docs/self-host-headscale.md).
+The configuration derives from Headscale's BSD-3-Clause `config-example.yaml`;
+see [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md).
 
 | File | What it is |
 |---|---|

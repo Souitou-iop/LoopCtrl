@@ -9,7 +9,8 @@ another network. Everything here can be self-hosted.
 LoopCtrl runs an XCUITest runner on the iPhone that serves an encrypted
 JSON-RPC API (protocol v1, port 8300). On the same Wi-Fi an operator talks to
 it directly. From anywhere else it needs a path to the phone, and this folder
-provides two interchangeable ones:
+provides interchangeable ones (a third, Cloudflare, is the relay again with a
+different front door; see below the table):
 
 | | In-app relay (`connect/relay/`) | Headscale tailnet (`connect/headscale/`) |
 |---|---|---|
@@ -18,6 +19,11 @@ provides two interchangeable ones:
 | Transport | The phone holds one WebSocket to the relay; the relay forwards whole HTTP exchanges down it. | WireGuard, direct when NAT allows, otherwise via your DERP. |
 | Operator reaches | The phone's own public address, `https://<slug>.<relay domain>/`: the control page in a browser, or `/rpc` for agents. | `100.64.x.y:8300` from any `tag:operator` node. |
 | Use it when | Default. Zero configuration on the customer's phone. | Fallback, or when you already run a tailnet. |
+
+**Cloudflare** (`connect/cloudflare/`): the same relay published through a Cloudflare
+Tunnel (no open port, no reverse proxy) and gated by Cloudflare Access. The phone and
+agents present a service token (`CF-Access-Client-Id` / `-Secret`); people sign in at
+Cloudflare. [connect/cloudflare/README.md](connect/cloudflare/README.md).
 
 Either way the operator pairs with the phone (X25519) and every call is
 sealed end to end with the LoopCtrl v1 envelope. **Neither the relay nor
@@ -30,6 +36,7 @@ use a relay you run or trust ([why](../docs/remote-control.md#trust)).
 ```
 connect/relay/        the relay (Go), its tests, the operator tool,
                       Dockerfile, compose file, nginx and systemd templates
+connect/cloudflare/   the relay behind Cloudflare Tunnel + Access: compose file, cloudflared config
 connect/headscale/    Headscale + embedded DERP: compose file, config, ACL policy, nginx
 cli/                  `loopctrl` operator CLI (direct or through the relay)
 docs/                 self-hosting guides and the protocol overview

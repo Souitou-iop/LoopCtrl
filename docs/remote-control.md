@@ -15,6 +15,13 @@ browser or an agent sends to the public address reaches the phone's server
 unchanged, so `/remote`, `/pair`, `/rpc`, `/stream`, `/skill` and the rest
 behave exactly as on the LAN.
 
+`/remote` is the page for **people**. Agents use the CLI, MCP server or Python client
+(`GET /skill`) against the same address, which is faster and sees the view tree; the
+page carries a machine-readable note saying so (`<meta name="agent-instructions">`).
+The relay may itself sit behind a Cloudflare Tunnel and Cloudflare Access: a service
+token (`CF-Access-Client-Id` / `-Secret`) lets the phone and agents through, people sign
+in at Cloudflare ([server/connect/cloudflare/](../server/connect/cloudflare/README.md)).
+
 ## Trust
 
 - **Pairing and the v1 envelope stay end to end.** The relay sees `/pair`
@@ -114,6 +121,9 @@ from the pairing key `K` the ticket was minted for, and every message after
 of its payload instead of the payload, the counter starting at 0. The page asks
 for it whenever it has WebCrypto.
 
+`STATE` also carries `input_blocked` (iOS is holding input back because the person at the
+phone has the camera or microphone open, see [Camera or microphone in use](#camera-or-microphone-in-use)).
+
 Up to 60 fps at `medium` (720p, 3 Mbit/s) and `high` (1080p, 8 Mbit/s), 30 at
 `low` (480p, 1 Mbit/s). One screen capture takes about 30 ms on a phone, so
 captures overlap: `workers` (default 3) threads capture in turn, paced to the
@@ -137,8 +147,12 @@ screen), so `CONFIG` carries `crop_width`/`crop_height` and the page scales the
 video past the screen box and clips it; taps keep mapping to the real
 402×874 point space. The device makes a keyframe only when asked
 (`KeyFrameInterval` is 0), so a viewer that joins late, or drops a frame, gets
-one through an RTCP PLI sent to the stream's RTP source port. H.264 viewers stay
-on the screenshot path, and a running system broadcast wins over both.
+one through an RTCP PLI sent to the stream's RTP source port. H.264 viewers get
+the same device stream, decoded and re-encoded to H.264 on the phone — the
+CoreDevice engine has no XCTest screenshot to fall back to, and a browser
+without HEVC still needs a picture. That transcode starts at the next IDR and
+keeps each H.264 lane's own bitrate and keyframe handling. A running system
+broadcast wins over both.
 
 `CONFIG` comes first and again whenever the encoder restarts (rotation,
 quality or codec change, or a restart after a failure). A new client starts at
@@ -163,9 +177,12 @@ frames for a second without returning one.
 
 **Codec.** The page asks for HEVC when its choice is Auto and the browser can
 decode it, or when the user picks H.265; the runner makes H.264 when the phone
-can't make HEVC. HEVC needs roughly a third less
-bitrate for the same picture, which on a slow link means more frames and less
-delay.
+can't make HEVC. Auto uses the same browser-capability check on every OS; a
+Windows browser without HEVC gets H.264, which the CoreDevice path serves
+through the phone-side transcode above. A browser whose H.265 decoder draws the
+stream wrong (seen in Edge on Windows) falls back to H.264 after three bad
+frames. HEVC needs roughly a third less bitrate for the same picture, which on
+a slow link means more frames and less delay.
 
 **Acknowledgements.** With `ack=1` the client calls the `stream_ack` RPC
 `{"viewer": "<id from HELLO>", "ts": <newest frame's ts>, "queue_ms": <n>}` a
@@ -218,12 +235,19 @@ Extensions.
 
 ## System broadcast
 
-Settings › System broadcast (all-in-one app only) adds a second way to get the
-screen: iOS's own screen broadcast (ReplayKit), started with one tap on the
-home screen's 系统录屏推流 row, which presses the system's broadcast button
-limited to LoopCtrl's extension. iOS starts a broadcast only that way, never
-on its own, and shows the red recording indicator while it runs. Until one is
-started, and the moment it ends, the stream takes screenshots as before.
+iOS's own screen broadcast (ReplayKit) is a second way to get the screen. The runner
+always accepts it and the home card always shows the start row, with no setting to turn on.
+iOS starts a broadcast only through its own picker, never on its own, and shows the red
+recording indicator while it runs. Until one is started, and the moment it ends, the
+stream takes screenshots as before.
+
+Start it with one tap on the home screen's 系统录屏推流 row, from the control page's
+Screen settings (系统录屏 / Screen sharing), or with the RPC
+`system_broadcast{action: "status" | "start" | "stop"}` (capability `system_broadcast`, both
+engines). `start` brings LoopCtrl forward, presses the hidden picker, taps the sheet's start
+button (accessibility tree first, then OCR), waits for the extension and returns to the
+previous app, within a 25 s budget. It answers `{running, source?, returned_to?, message?}`.
+Agents don't need it: it only matters for live video.
 
 The extension (`LoopCtrlBroadcast`, a broadcast upload extension) gets each
 picture as iOS draws it, with no screenshot taken and no JPEG made: it turns
@@ -242,8 +266,7 @@ with `welcome`; the extension tries the ports in turn and counts as
 connected only once welcomed. No App Group is needed, so re-signing stays
 as it is. The runner takes one connection at a time, and only while the
 screen is being captured (`UIScreen.isCaptured`): another app could reach a
-loopback port, but not make the screen be recorded. Turning the switch off
-ends a running broadcast.
+loopback port, but not make the screen be recorded.
 
 Starting a broadcast must work however long LoopCtrl has been running, so
 the runner keeps its side up by itself:
@@ -251,19 +274,40 @@ the runner keeps its side up by itself:
 - **A port nobody answers on is left behind.** Seen on an iPhone 17: after
   LoopCtrl had spent a while suspended, iOS showed the broadcast running,
   the extension's connection went through, and the runner never heard of
-  it; turning the switch off and on didn't help, killing LoopCtrl did. The
+  it; stopping and restarting the broadcast didn't help, killing LoopCtrl did. The
   socket of the listener lost while suspended still held the port, the
   kernel still completed connections to it, and nothing took them. So the
   runner listens anew, on the next port and never sharing one, the moment
   iOS starts recording the screen (and whenever a listener fails: after
-  0.5, 1, 2, 4, then every 5 s; it also looks every 5 s while the switch is
-  on, and when LoopCtrl comes to the front), and the extension drops a
+  0.5, 1, 2, 4, then every 5 s; it also looks every 5 s, and when
+  LoopCtrl comes to the front), and the extension drops a
   connection that isn't welcomed within 5 s for the next port.
 - **A new connection wins.** The extension connects again only after it
   lost its connection, so a new one replaces any the runner still holds,
   even if that one's close never arrived.
 - **iOS may report the capture late** while LoopCtrl is in the background;
   the runner waits up to 15 s for `isCaptured` before refusing.
+
+### Camera or microphone in use
+
+iOS refuses remote input while the person at the phone has the camera or microphone open
+(measured on iOS 27.3):
+
+- Opening the display gate while the microphone (or Camera) is in use fails with
+  CoreDevice error 9022, "The device microphone or camera is currently in use."
+  Input needs the gate, so every `tap`/`home`/... fails. The handler then answers
+  "camera or microphone in use - input blocked by iOS; press Home on the phone"
+  (code `input_blocked_camera_or_microphone`), `coredevice` reports `state: "blocked"`,
+  `STATE.input_blocked` is true (the page shows a short tag), and the gate is retried
+  every 2.5 s: input returns by itself when the condition clears. The tunnel and the
+  accessibility tree stay up meanwhile. No input path that survives Camera is known
+  (XCTest input is unauthorized on this build; `launch_app`/`terminate_app` need the
+  same session).
+- Stopping the service, the test ending and the app terminating close the
+  display gate, the HID client, every service client, the RSD handshake and the
+  tunnel adapter (`CoreDeviceInput.releaseAll`). iOS lists a live session in
+  Settings as "viewing and controlling this iPhone"; whether it, or the paired
+  entry, outlives a clean close is not measured here.
 
 ## Direct on the LAN
 
@@ -376,8 +420,33 @@ edge and a short hold, as a person does), **Notification Center**
 (`notification_center`: down from the top edge), **Control Center**
 (`control_center`: down from the top-right corner, or up from the bottom on a
 phone with a Home button) and **Rotate** (`rotate`: between portrait and
-landscape, or to a given `orientation`). Whether the interface turns is
-up to the app in front; the reply gives the screen size afterwards.
+landscape, or to a given `orientation`). `rotate` turns the device, as Device
+Hub does, and the page turns the whole device (body, buttons, screen) with it.
+Whether the app's interface follows is up to the app in front (the Home Screen
+never does, and reads sideways, as on a real phone); the reply says both
+(`device_orientation`, `orientation`, `interface_turned`). The screen stream
+itself is always the portrait panel, so the page needs no new frame to turn.
+Coordinates sent by agents are in interface points (the screenshot's space);
+the page sends `space:"display"` (capability `input_space`), the portrait
+panel's points, so a turn in flight cannot misplace a touch.
+
+### Typing
+
+`type{text}` goes in as HID key events for ASCII and as a pasteboard paste
+(Command-V) for everything else. A tap that focuses a field returns before the
+field has focus, so when a finger lifted less than 1.5 s ago `type` first waits
+(up to 1.2 s) until the tree shows a focused text entry or the keyboard's keys.
+Nothing found after that still types, but the reply says `verified:false` with a
+`warning`, and the page shows it as a short snack. Without a readable tree the
+wait is a fixed half second.
+
+Limits of third-party input methods, which are not worked around:
+
+- A keyboard that composes its own text (WeChat's pinyin, for example) keeps
+  what it was given as an unfinished composition: digits pick a candidate
+  instead of typing, and `clear` does not remove the composition.
+- Some of them ignore the pasteboard paste, so non-ASCII text (always
+  `verified:false`) may not arrive. Switch to the system keyboard first.
 
 ### Actions on screen
 
@@ -412,6 +481,32 @@ The page reads `page_source{visible_only:true}` and parses its lines
 indent per level). It lists the elements, outlines the one under the pointer
 on the screen, taps an element's centre when you choose it, and can draw every
 frame as a wireframe for screens that black out capture.
+
+Limits of the CoreDevice tree (it comes from `remoteAXService`, not XCTest):
+
+- It is flat: no containers, and there is no `hittable` flag. Reading costs about 12 ms per element, so a
+  very dense screen can run out of its time budget; `page_source` then says
+  `truncated: true` with `truncated_reason` and returns the elements read so far.
+- Widget (remote view) content has no usable frame: its frames are in the
+  widget's own coordinates, so the runner reports them as `has_frame: false`
+  (`remote: true`) and the page draws nothing for them. They still list in
+  `page_source` and `find_element`, but cannot be tapped by ref. Nothing in the
+  node says a frame is widget-local (`remote` is false and the host's frame is
+  not in the tree), so the runner decides by process: a pid other than the app
+  root's whose executable path is inside an `.appex` (an app extension) loses
+  its frames. WebKit's content process (Safari pages) answers in screen
+  coordinates and keeps them.
+- Right after `home`, `launch_app`, `activate_app`, `app_switcher`, `terminate_app`
+  or `open_url` the service's "frontmost app" lags: it can name the previous app
+  or give part of the new screen. Within 2.5 s of one of those the runner reads
+  again (bounded, about a second) until the root app changed and two reads
+  agree, and marks an answer that did not settle with `settling: true`.
+- On a cellular-only link the tree is unavailable (input and the stream still
+  work); the page hides the outlines and the tree panel. See
+  [cellular-link.md](cellular-link.md).
+- The phone's own orientation (`device_orientation`) is "unknown" until the
+  first `rotate`, and turning the phone by hand does not update it; the
+  interface orientation (`orientation`) follows the screenshot.
 
 The runner notices those screens itself: when a captured frame is almost
 entirely black (16 × 16 samples, every channel at most 24), `STATE` carries

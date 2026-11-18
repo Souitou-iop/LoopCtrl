@@ -38,7 +38,11 @@ Agent 会先读手机提供的说明书，再从手机上下载客户端，然�
 
 如果 Agent 就跑在这台手机上（比如 Minis），地址用 `127.0.0.1`。如果 Agent 在同一 Wi-Fi 下的电脑上，
 先打开 **局域网访问**，再把 App 里显示的地址交给它。在别的网络里，可以通过[远程服务](#remote)
-或 [Tailnet 组网](#tailnet)连接。
+或 [Tailnet 组网](#tailnet)连接（中继也可以放在
+[Cloudflare Access](server/connect/cloudflare/README.md) 后面）。
+
+Agent 请用手机提供的 CLI、MCP 服务或 Python 客户端操作手机，不要在浏览器里点网页控制页：那个页面是给人用的，
+Agent 通过浏览器插件操作它更慢，也读不到视图树。
 
 > [!CAUTION]
 > **配对成功的客户端能控制整台手机**：所有 App、所有画面，以及你能输入的一切。只批准你自己
@@ -85,7 +89,7 @@ sequenceDiagram
    中信任证书，并打开 **开发者模式**（设置 → 隐私与安全性 → 开发者模式，开启后重启）。
 3. **配对一次。** iOS 27 及以上直接在手机上配对。iOS 27 以下，用数据线连一次
    [LoopCtrl Pair](pair/)，或者导入配对文件。见[系统要求](#requirements)。
-4. **挂载磁盘镜像。** 连上 LocalDevVPN 或 Shadowrocket，打开 LoopCtrl，点 **挂载磁盘镜像**，App 会带你一步步完成。
+4. **挂载磁盘镜像。** 连上隧道 App（LocalDevVPN、Shadowrocket、Surge 或 Loon），打开 LoopCtrl，点 **挂载磁盘镜像**，App 会带你一步步完成。
 5. **启动。** 点 **启动服务**。第一次启动时，iOS 会要求输入锁屏密码，并请求 **通知** 和 **本地网络** 权限。
    两个都要允许，因为批准客户端就是在通知里完成的。
 
@@ -134,8 +138,12 @@ App 在 **iOS 16 及以上**都能运行。不同版本的区别在于怎么配�
 
 所有版本都需要：
 
-- **隧道 App**，用于回环：[LocalDevVPN](https://apps.apple.com/app/localdevvpn/id6755608044)，或者 Shadowrocket
-  （在 设置 → 其他 中打开 “Include Route 10.7.0.1/32”）。它只是把一个私有地址回送给手机，不转发其他任何流量。
+- **隧道 App**，用于回环：[LocalDevVPN](https://apps.apple.com/app/localdevvpn/id6755608044)，Shadowrocket
+  （在 设置 → 其他 中打开 “Include Route 10.7.0.1/32”），Surge 5.23+（模块里写
+  `[General] ipv6-vif = disabled`、`tun-included-routes = %INSERT% 10.7.0.1/32` 和
+  `[IP Rewrite] 10.7.0.1 = reflect`；用 `surge:///start` 启动），或 Loon Build 1007+
+  （`ipv6-vif = off`、`include-tun = 10.7.0.1/32`，插件里写 `[IP Rewrite] 10.7.0.1 = reflect`；`loon://on`）。
+  这些配置放在哪里，请看 Surge 和 Loon 的官方手册。它只是把一个私有地址回送给手机，不转发其他任何流量。
 - **Wi-Fi。** 任意网络都行，只有蜂窝网络不行。
 - **磁盘镜像** 只需下载一次，来自 [doronz88/DeveloperDiskImage](https://github.com/doronz88/DeveloperDiskImage)
   的一个固定 commit：先走 jsDelivr，失败再走 GitHub。无论从哪里下载，每个文件都要和固定的 SHA-256 一致。
@@ -229,6 +237,8 @@ Tailnet 来源，并且一律按远程处理，不会被当成本机。Shadowroc
   [server/docs/self-host-relay.md](server/docs/self-host-relay.md)。
 - **Headscale**，配合自建 DERP 服务器，用于 Tailnet 组网：
   [server/docs/self-host-headscale.md](server/docs/self-host-headscale.md)。
+- **Cloudflare Tunnel + Access**，放在同一个中继前面，无需开放端口，手机和 Agent 用服务令牌通过：
+  [server/connect/cloudflare/](server/connect/cloudflare/README.md)。
 - 操作员命令行工具，用来通过中继操作手机。
 
 App 一侧的中继约定见 [docs/relay-enrollment.md](docs/relay-enrollment.md) 和 [docs/remote-control.md](docs/remote-control.md)，也可以照着它们自己实现中继。
@@ -241,12 +251,17 @@ App 一侧的中继约定见 [docs/relay-enrollment.md](docs/relay-enrollment.md
 JSON-RPC 2.0，走 `POST /rpc`，装在加密信封里，没有明文模式。`GET /schema` 列出全部方法和参数，
 [`SKILL.md`](SKILL.md) 就是手机在 `GET /skill` 提供的说明书。
 
-- **看**：`page_source`、`find_element`、`screen_text`（设备端 OCR）、`screenshot`、`collect`
-- **点和滑**：`tap`、`double_tap`、`long_press`、`tap_element`、`find_and_tap`、`swipe`、`scroll`、`scroll_to_element`、`page`、`drag`
+- **看**：`page_source`、`find_element`、`screen_text`（设备端 OCR）、`screenshot`、`collect`。
+  CoreDevice 引擎下的树是扁平的（没有容器，没有 `hittable`），每个元素约 12 ms（很密的页面会
+  `truncated`），小组件内容没有 frame，并且**在只有蜂窝的链路上不可用**：`page_source`、
+  `find_element`、`read_value`、`collect`、`scroll_to_element` 会失败，输入和 `screenshot`
+  照常（[详情](docs/cellular-link.md)）。能读树时 `device_info.capabilities` 带 `coredevice_tree`。
+  `device_orientation` 在第一次 `rotate` 之前是 "unknown"，手动转屏不会更新它。
+- **点和滑**：`tap`、`double_tap`、`long_press`、`tap_element`、`find_and_tap`、`swipe`、`scroll`、`scroll_to_element`、`page`、`drag`、`touch`
 - **输入**：`type`、`clear_text`
 - **App**：`resolve_app`、`launch_app`、`activate_app`、`terminate_app`、`list_apps`、`open_url`
-- **设备**：`device_info`、`home`、`lock`、`unlock`、`is_locked`、`volume`、`clipboard`、`keep_awake`、`system_screenshot`、`wait`
-- **服务**：`config`、`logs`、`reset`、`stream_ticket`
+- **设备**：`device_info`、`home`、`lock`、`unlock`、`is_locked`、`volume`、`button`、`clipboard`、`keep_awake`、`system_screenshot`、`wait`
+- **服务**：`config`、`coredevice`、`logs`、`reset`、`stream_ticket`
 
 `device_info` 会给出 `capabilities` 列表，客户端按能力判断功能，不必比较版本号。普通 HTTP：`/skill`、`/schema`、
 `/whoami`、`/docs` 和 `/pair` 无需密钥。`/remote` 是浏览器控制页，真正控制前会先配对。`/stream`（实时 H.264，格式见
@@ -258,6 +273,11 @@ JSON-RPC 2.0，走 `POST /rpc`，装在加密信封里，没有明文模式。`G
 |---|---|---|
 | Python，[`Scripts/loopctrl_rpc.py`](Scripts/loopctrl_rpc.py) | `/skill/clients/python` | 任何系统。只依赖标准库；通过网络配对时还需要 `cryptography`。自带 `scan` 和 `--nearby`。 |
 | 静态 CLI，[`cli/`](cli/) | `/skill/clients/cli` + `/skill/clients/cli.sh` | 没有解释器的沙盒环境。`aarch64-linux-musl`，无任何依赖；用 `sh loopctrl.sh …` 运行。 |
+| MCP 服务，`loopctrl_rpc.py … mcp` | Python 客户端 | 只支持 MCP 的 Agent（Claude Desktop、Cursor）：`claude mcp add loopctrl -- python3 loopctrl_rpc.py --host <手机>:8300 mcp`。工具有 `loopctrl_call`、`loopctrl_run`（一批步骤只走一次往返）、`loopctrl_screenshot`。 |
+
+`run '<JSON 步骤>'`（Python）和 `call run_steps`（任何客户端）会把最多 20 步交给手机一次执行，只有一次往返。
+使用 Cloudflare Access 时，将中继的 HTTPS 地址设为 `LOOPCTRL_RELAY_URL`，再设置
+`CF_ACCESS_CLIENT_ID` 和 `CF_ACCESS_CLIENT_SECRET`。将同源的手机 HTTPS 地址传给 `--host`。
 
 ```bash
 curl -o loopctrl_rpc.py http://<手机>:8300/skill/clients/python
@@ -294,7 +314,7 @@ python3 loopctrl_rpc.py --host <手机>:8300 call find_element '{"element_id":"W
 
 | 目录 | 内容 | 发布方式 |
 |---|---|---|
-| （根目录） | App 和手机上的运行器 | 标签 `vX.Y.Z`：`LoopCtrl.ipa` |
+| （根目录） | iPhone App，自动化 runner 已内嵌 | 标签 `vX.Y.Z`：`LoopCtrl.ipa` |
 | [`server/`](server/) | 中继和 Headscale 模板，用于自己部署连接层 | 标签 `server-vX.Y.Z`：`ghcr.io/souitou-iop/loopctrl-relay` |
 | [`pair/`](pair/) | LoopCtrl Pair，USB 配对助手（Windows、macOS、Linux、Android） | 标签 `pair-vX.Y.Z`：发布页上的安装包 |
 
@@ -318,10 +338,6 @@ make ipa                     # → LoopCtrl.ipa
 - 第一次运行 `make` 时，会从源码构建 idevice 框架（要几分钟，只需一次），还会生成包含你的 team 和 bundle 前缀的
   `Config/Local.xcconfig`，并根据 `project.yml` 生成 Xcode 工程。签名设置请改在这些文件里，不要在 Xcode 里改。
 - LoopCtrl 如何在进程内加载 runner，见 [`docs/runner-merge-spike.md`](docs/runner-merge-spike.md)。
-- **旧的双 App 构建** 仍然保留，作为备用：`make ipa-twoapp` 会生成 `LoopCtrl-TwoApp.ipa` 和 `LoopCtrlUITests-Runner.ipa`，
-  把 App 和 runner 分成两个 App（`Scripts/package-release.sh --two-app` 可以一起处理）。它占两个侧载名额，也不支持远程连接。
-  有付费账号的话，还可以用 Xcode 运行这个 runner：`make build`，打开 `LoopCtrl.xcodeproj`，选择 **LoopCtrl** scheme，
-  执行 **Product → Test**。
 - **CLI** 单独构建，需要 Docker 或 `zig`：`make -C cli build`、`make -C cli test`，或用 `make -C cli macos`
   构建支持近场发现的 macOS 客户端。`cli/loopctrl` 已提交进仓库，因为 runner 会内置它；修改 `cli/main.c`
   或协议后记得重新构建。
@@ -336,6 +352,10 @@ make ipa                     # → LoopCtrl.ipa
 
 <a id="security"></a>
 ## 安全模型
+
+**分发方式。** LoopCtrl 只能侧载。iOS App 使用私有的 XCTest/SpringBoard API、
+Developer Disk Image 和进程内 XCTest bundle，不能上 App Store。详见
+[`SECURITY.md`](SECURITY.md)。
 
 - 在你放开访问之前，服务只监听 `127.0.0.1`；每放开一级，都要在手机上手动打开。
 - 每个客户端都用 X25519 密钥配对，并且要你在手机上点允许。密钥指纹让你确认它就是你要连的那个客户端。

@@ -1,38 +1,22 @@
-.PHONY: page-push build ipa ipa-allinone ipa-twoapp clean help
+.PHONY: page-push build ipa chrome clean help
 
 PROJECT       = LoopCtrl.xcodeproj
 SCHEME        = LoopCtrl
 DERIVED_DATA  = build
 BUILD_DIR     = $(DERIVED_DATA)/Build/Products/Debug-iphoneos
-
-MAIN_APP      = LoopCtrl.app
-MAIN_IPA      = LoopCtrl-TwoApp.ipa
-
-RUNNER_APP    = LoopCtrlUITests-Runner.app
-RUNNER_BIN    = LoopCtrlUITests-Runner
+APP           = LoopCtrl.app
+IPA           = LoopCtrl.ipa
 XCTEST_BUNDLE = LoopCtrlUITests.xctest
-RUNNER_IPA    = LoopCtrlUITests-Runner.ipa
 
-# `make ipa UNSIGNED=1` (or ipa-twoapp): build without Xcode signing and sign
-# ad-hoc instead, for a team with no registered device (Xcode can't make a
-# profile) or for release packages that SideStore / Scripts/sign-ipa.sh re-sign
-# anyway. The bundle prefix drops the team suffix Local.xcconfig adds.
+# `make ipa UNSIGNED=1` builds without Xcode signing and signs ad-hoc instead,
+# for a team with no registered device (Xcode can't make a profile) or for
+# release packages that SideStore / Scripts/sign-ipa.sh re-sign anyway. The
+# bundle prefix drops the team suffix Local.xcconfig adds.
 ifdef UNSIGNED
 XCODE_SIGNING = CODE_SIGNING_ALLOWED=NO LOOPCTRL_BUNDLE_PREFIX=top.ebato
 else
 XCODE_SIGNING = -allowProvisioningUpdates
 endif
-
-# `make ipa DEV=1` (usually with UNSIGNED=1): a test build with its own bundle
-# id (<prefix>.loopctrl.dev) and name (LoopCtrl Dev), packaged as
-# LoopCtrl-Dev.ipa, so it installs next to the release app.
-ifdef DEV
-DEV_SETTINGS  = LOOPCTRL_BUNDLE_SUFFIX=.dev "LOOPCTRL_DISPLAY_NAME=LoopCtrl Dev"
-endif
-
-# Signing identity is read from the freshly-built app (below) so the
-# re-sign uses EXACTLY what xcodebuild chose from the Xcode project's automatic
-# signing — never a guessed keychain identity. Do NOT hardcode it here.
 
 # Extra settings handed to xcodebuild, for version stamping from CI without
 # editing project.yml:
@@ -40,11 +24,11 @@ endif
 EXTRA_BUILD_SETTINGS ?=
 
 # ──────────────────────────────────────────────
-# Build both targets with Xcode signing
+# One app, one package
 # ──────────────────────────────────────────────
-# A fresh clone has neither: the project is generated (gitignored) and the
-# signing config is per developer. Both are produced on demand, so
-# `git clone` → `make ipa` works with nothing else set up.
+# A fresh clone has neither the project (gitignored) nor the signing config
+# (per developer). Both are produced on demand, so `git clone` → `make ipa`
+# works with nothing else set up.
 Config/Local.xcconfig:
 	@./Scripts/setup-signing.sh
 
@@ -52,14 +36,13 @@ $(PROJECT)/project.pbxproj: project.yml Config/Signing.xcconfig Config/Local.xcc
 	@command -v xcodegen >/dev/null || { echo "❌ xcodegen not found — brew install xcodegen"; exit 1; }
 	xcodegen generate --quiet
 
-build: Frameworks/IDevice.xcframework $(PROJECT)/project.pbxproj
-build:
+build: Frameworks/IDevice.xcframework $(PROJECT)/project.pbxproj chrome
 	@# Stamp BEFORE xcodebuild, not inside it. As an Xcode pre-build phase the
 	@# generated file is written after the Swift compile has already read it, so
 	@# the binary ships the PREVIOUS stamp — exactly the "is my change deployed?"
 	@# ambiguity this is meant to remove.
 	@./Scripts/stamp-build.sh
-	xcodebuild build-for-testing \
+	xcodebuild build \
 		-project $(PROJECT) \
 		-derivedDataPath $(DERIVED_DATA) \
 		-scheme $(SCHEME) \
@@ -67,209 +50,13 @@ build:
 		$(XCODE_SIGNING) \
 		ARCHS=arm64 \
 		$(EXTRA_BUILD_SETTINGS)
-	@echo ""
-	@echo "✅ Build completed"
-	@echo "   $(BUILD_DIR)/$(MAIN_APP)"
-	@echo "   $(BUILD_DIR)/$(RUNNER_APP)"
 
-# ──────────────────────────────────────────────
-# The older two-app build, for developers and as a fallback (not released)
-#
-#   LoopCtrl-TwoApp.ipa         — Main app (settings & control UI)
-#   LoopCtrlUITests-Runner.ipa  — XCTest runner (automation engine)
-#
-# The two are installed side by side; the app starts the runner through its
-# loopctrl:// URL scheme. Remote service (relay) needs the default build.
-# ──────────────────────────────────────────────
-ipa-twoapp: build
-	@echo ""
-	@# === Runner IPA ===
-	@echo "🎨 Adding the app icon to Runner..."
-	@# The XCTRunner template declares no icon (no CFBundleIcons, no
-	@# Assets.car), so iOS shows a placeholder. Ship plain PNGs and point at
-	@# them with CFBundleIconFiles only: a CFBundleIconName would send iOS to
-	@# an Assets.car the Runner doesn't have, and it would fall back to the
-	@# placeholder (notifications included). Icons: Scripts/make-runner-icons.py.
+# The runner is not a separate app: LoopCtrlUITests.xctest rides in PlugIns/ and
+# InProcessRunner dlopens XCTest after the DDI mount. One target, one bundle id,
+# one IPA.
+ipa: build
 	@set -e; \
-	APP="$(BUILD_DIR)/$(RUNNER_APP)"; PLIST="$$APP/Info.plist"; PB=/usr/libexec/PlistBuddy; \
-	rm -f "$$APP"/AppIcon*.png; \
-	cp Config/RunnerIcon/*.png "$$APP/"; \
-	$$PB -c "Delete :CFBundleIcons" "$$PLIST" 2>/dev/null || true; \
-	$$PB -c "Delete :CFBundleIcons~ipad" "$$PLIST" 2>/dev/null || true; \
-	$$PB -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles array" "$$PLIST"; \
-	i=0; for n in AppIcon20x20 AppIcon29x29 AppIcon40x40 AppIcon60x60; do \
-		$$PB -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:$$i string $$n" "$$PLIST"; i=$$((i+1)); \
-	done; \
-	$$PB -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles array" "$$PLIST"; \
-	i=0; for n in AppIcon20x20 AppIcon29x29 AppIcon40x40 AppIcon76x76 AppIcon83.5x83.5; do \
-		$$PB -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:$$i string $$n" "$$PLIST"; i=$$((i+1)); \
-	done
-	@echo "🔧 Stripping XCTest frameworks from Runner..."
-	rm -rf "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks/XCTAutomationSupport.framework"
-	rm -rf "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks/XCTest.framework"
-	rm -rf "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks/XCTestCore.framework"
-	rm -rf "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks/XCTestSupport.framework"
-	rm -rf "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks/XCUIAutomation.framework"
-	rm -rf "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks/XCUnit.framework"
-	rm -rf "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks/Testing.framework"
-	rm -f  "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks/libXCTestSwiftSupport.dylib"
-	@rmdir "$(BUILD_DIR)/$(RUNNER_APP)/Frameworks" 2>/dev/null || true
-	@# ── Back-compat shim for older iOS (see LoopCtrlCompat/XCTCompatShim.m) ──
-	@# Xcode's prebuilt XCTRunner stub hard-binds classes that don't exist in the
-	@# XCTest shipped by older Developer disk images, so the runner dies at launch
-	@# with "Symbol not found: _OBJC_CLASS_$$_XCTCommandLineToolHelper" on e.g.
-	@# iOS 16. We ship a dylib defining the missing class and re-point just that
-	@# one bind record at it — the symbol is only touched on the --run-as-tool
-	@# path, which testmanagerd-launched runs never take.
-	@echo "🩹 Building + inserting the older-iOS compat shim..."
-	@# Both steps below are one-shot: insert-dylib.py would refuse a second load command,
-	@# and the bind record is already re-pointed, so retarget-bind-ordinal.py
-	@# finds nothing to change and fails the build. That happens whenever `make
-	@# ipa-twoapp` runs twice without the runner being rebuilt in between, which reads
-	@# as a broken build rather than as work already done. The patching runs on
-	@# a copy that only replaces the binary once every step has succeeded — a
-	@# half-patched runner (shim loaded, symbol not retargeted) would otherwise
-	@# be mistaken for a finished one by the check below and shipped.
-	@set -e; \
-	APP="$(BUILD_DIR)/$(RUNNER_APP)"; \
-	if otool -L "$$APP/$(RUNNER_BIN)" | grep -q libXCTCompatShim; then \
-		echo "   ✅ shim already present — skipping"; \
-		exit 0; \
-	fi; \
-	SDK="$$(xcrun --sdk iphoneos --show-sdk-path)"; \
-	mkdir -p "$$APP/Frameworks"; \
-	xcrun -sdk iphoneos clang -dynamiclib -arch arm64 -isysroot "$$SDK" \
-		-mios-version-min=16.0 -install_name "@rpath/libXCTCompatShim.dylib" \
-		-framework Foundation -o "$$APP/Frameworks/libXCTCompatShim.dylib" \
-		LoopCtrlCompat/XCTCompatShim.m; \
-	BIN="$$APP/$(RUNNER_BIN)"; TMP="$$BIN.patching"; \
-	cp "$$BIN" "$$TMP"; \
-	trap 'rm -f "$$TMP"' EXIT; \
-	python3 Scripts/insert-dylib.py "$$TMP" "@rpath/libXCTCompatShim.dylib"; \
-	ORD="$$(python3 Scripts/dylib-ordinal.py "$$TMP" libXCTCompatShim)"; \
-	python3 Scripts/retarget-bind-ordinal.py "$$TMP" \
-		'_OBJC_CLASS_$$_XCTCommandLineToolHelper' "$$ORD"; \
-	python3 Scripts/retarget-undef-symbol.py "$$TMP" \
-		'_OBJC_CLASS_$$_XCTCommandLineToolHelper' libXCTCompatShim; \
-	mv "$$TMP" "$$BIN"
-	@echo "🧹 Removing dSYM debug symbols from the app..."
-	@# build-for-testing embeds a .dSYM inside the app; it is debug-symbol data,
-	@# not needed at runtime, and bloats the IPA (~3MB). Strip it before packaging.
-	@find "$(BUILD_DIR)/$(RUNNER_APP)" -name "*.dSYM" -exec rm -rf {} + 2>/dev/null || true
-	@echo "🔗 Registering loopctrl:// URL scheme..."
-	@PLIST="$(BUILD_DIR)/$(RUNNER_APP)/Info.plist"; \
-	/usr/libexec/PlistBuddy -c "Delete :CFBundleURLTypes" "$$PLIST" 2>/dev/null || true; \
-	/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" "$$PLIST"; \
-	/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0 dict" "$$PLIST"; \
-	/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLName string top.ebato.loopctrl" "$$PLIST"; \
-	/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" "$$PLIST"; \
-	/usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string loopctrl" "$$PLIST"
-	@echo "📡 Declaring the nearby Bonjour service type..."
-	@# Advertising _loopctrl._tcp (nearby discovery) fails with NoAuth unless the
-	@# app declares the type. Only the nearby listener depends on it.
-	@PLIST="$(BUILD_DIR)/$(RUNNER_APP)/Info.plist"; \
-	/usr/libexec/PlistBuddy -c "Delete :NSBonjourServices" "$$PLIST" 2>/dev/null || true; \
-	/usr/libexec/PlistBuddy -c "Add :NSBonjourServices array" "$$PLIST"; \
-	/usr/libexec/PlistBuddy -c "Add :NSBonjourServices:0 string _loopctrl._tcp" "$$PLIST"
-	@echo "🏷  Aligning .xctest bundle id with the Runner..."
-	@# Rewrite the embedded .xctest CFBundleIdentifier to match the Runner app id,
-	@# so the plugin and its host share one identifier. Done BEFORE the re-sign so
-	@# the new plist is covered by the signature. Runner id is read at runtime
-	@# (not hardcoded).
-	@set -e; \
-	RUNNER_PLIST="$(BUILD_DIR)/$(RUNNER_APP)/Info.plist"; \
-	XCTEST_PLIST="$(BUILD_DIR)/$(RUNNER_APP)/PlugIns/$(XCTEST_BUNDLE)/Info.plist"; \
-	RUNNER_ID="$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$$RUNNER_PLIST")"; \
-	OLD_ID="$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$$XCTEST_PLIST")"; \
-	/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $$RUNNER_ID" "$$XCTEST_PLIST"; \
-	echo "   .xctest: $$OLD_ID -> $$RUNNER_ID"
-	@echo "🔏 Re-signing Runner (identity read back from what xcodebuild signed)..."
-	@# Read the signing identity xcodebuild actually used, straight off the built
-	@# app — this reflects the Xcode project's automatic signing (team + cert),
-	@# so the re-sign can never drift from the build. Match by the cert's SHA-1 in
-	@# the keychain to pin the exact identity.
-	@set -e; \
-	APP="$(BUILD_DIR)/$(RUNNER_APP)"; \
-	AUTH="$$(codesign -dvv "$$APP" 2>&1 | sed -n 's/^Authority=//p' | head -1)"; \
-	if [ -n "$(UNSIGNED)" ]; then AUTH="-"; fi; \
-	if [ -z "$$AUTH" ]; then echo "🔴 could not read signing identity from $$APP"; exit 1; fi; \
-	SHA="$$(security find-identity -v -p codesigning 2>/dev/null | grep -F "$$AUTH" | head -1 | awk '{print $$2}')"; \
-	IDENT="$${SHA:-$$AUTH}"; if [ "$$AUTH" = "-" ]; then IDENT="-"; fi; \
-	echo "   using: $$AUTH ($$IDENT)"; \
-	for dylib in "$$APP/Frameworks/"*.dylib; do \
-		[ -f "$$dylib" ] || continue; \
-		echo "   signing $$(basename "$$dylib")"; \
-		codesign --force --sign "$$IDENT" "$$dylib"; \
-	done; \
-	codesign --force --sign "$$IDENT" "$$APP/PlugIns/$(XCTEST_BUNDLE)"; \
-	codesign --force --sign "$$IDENT" --preserve-metadata=entitlements "$$APP"
-	@# Everything dyld loads must carry a signature — an unsigned dylib in
-	@# Frameworks/ makes the runner die at launch with "mapped file has no
-	@# cdhash", which looks nothing like a signing problem from the device side.
-	@echo "🔍 Verifying every embedded binary is signed..."
-	@set -e; \
-	APP="$(BUILD_DIR)/$(RUNNER_APP)"; \
-	for f in "$$APP/Frameworks/"*.dylib "$$APP/PlugIns/$(XCTEST_BUNDLE)" "$$APP"; do \
-		[ -e "$$f" ] || continue; \
-		codesign -v "$$f" 2>/dev/null || { echo "🔴 unsigned: $$f"; exit 1; }; \
-	done; \
-	echo "   ✅ all embedded binaries signed"
-	@echo "📦 Packaging $(RUNNER_IPA)..."
-	rm -rf "$(BUILD_DIR)/Payload"
-	mkdir -p "$(BUILD_DIR)/Payload"
-	cp -R "$(BUILD_DIR)/$(RUNNER_APP)" "$(BUILD_DIR)/Payload/"
-	cd "$(BUILD_DIR)" && zip -qr "$(RUNNER_IPA)" Payload/
-	mv "$(BUILD_DIR)/$(RUNNER_IPA)" ./
-	rm -rf "$(BUILD_DIR)/Payload"
-	@echo "✅ $(RUNNER_IPA)"
-	@echo ""
-	@# === Main App IPA ===
-	@echo "📦 Packaging $(MAIN_IPA)..."
-	rm -rf "$(BUILD_DIR)/Payload"
-	mkdir -p "$(BUILD_DIR)/Payload"
-	cp -R "$(BUILD_DIR)/$(MAIN_APP)" "$(BUILD_DIR)/Payload/"
-	cd "$(BUILD_DIR)" && zip -qr "$(MAIN_IPA)" Payload/
-	mv "$(BUILD_DIR)/$(MAIN_IPA)" ./
-	rm -rf "$(BUILD_DIR)/Payload"
-	@echo "✅ $(MAIN_IPA)"
-	@ls -lh $(MAIN_IPA)
-	@ls -lh $(RUNNER_IPA)
-	@echo ""
-	@echo "════════════════════════════════════════"
-	@echo "  $(MAIN_IPA)  — Settings & control UI"
-	@echo "  $(RUNNER_IPA)  — XCTest automation engine"
-	@echo "════════════════════════════════════════"
-
-# ──────────────────────────────────────────────
-# The default build: LoopCtrl and its runner as one app (what releases ship)
-#
-#   LoopCtrl.ipa — LoopCtrl's own executable (no XCTest link, launches without a
-#   DDI) with PlugIns/LoopCtrlUITests.xctest; XCTest is loaded in-process after
-#   the mount (docs/runner-merge-spike.md). Same bundle id as the two-app
-#   build's main app, so it replaces that install. The scheme and target keep
-#   their internal name, LoopCtrlAllInOne.
-# ──────────────────────────────────────────────
-ALLINONE_APP  = LoopCtrlAllInOne.app
-ALLINONE_IPA  = $(if $(DEV),LoopCtrl-Dev.ipa,LoopCtrl.ipa)
-
-# Old name of `ipa`, kept so existing scripts and habits still work.
-ipa-allinone: ipa
-
-ipa: Frameworks/IDevice.xcframework $(PROJECT)/project.pbxproj
-	@./Scripts/stamp-build.sh
-	xcodebuild build \
-		-project $(PROJECT) \
-		-derivedDataPath $(DERIVED_DATA) \
-		-scheme LoopCtrlAllInOne \
-		-destination "generic/platform=iOS" \
-		$(XCODE_SIGNING) \
-		ARCHS=arm64 \
-		$(DEV_SETTINGS) \
-		$(EXTRA_BUILD_SETTINGS)
-	@# Same two steps the runner gets in `ipa-twoapp`, for the same reasons: the
-	@# plug-in carries the host's bundle id, and is re-signed before the host.
-	@set -e; \
-	APP="$(BUILD_DIR)/$(ALLINONE_APP)"; \
+	APP="$(BUILD_DIR)/$(APP)"; \
 	find "$$APP" -name "*.dSYM" -exec rm -rf {} + 2>/dev/null || true; \
 	rm -f "$$APP/__preview.dylib"; \
 	APP_ID="$$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$$APP/Info.plist")"; \
@@ -286,11 +73,11 @@ ipa: Frameworks/IDevice.xcframework $(PROJECT)/project.pbxproj
 	codesign --verify --deep --strict "$$APP"
 	rm -rf "$(BUILD_DIR)/Payload"
 	mkdir -p "$(BUILD_DIR)/Payload"
-	cp -R "$(BUILD_DIR)/$(ALLINONE_APP)" "$(BUILD_DIR)/Payload/"
-	cd "$(BUILD_DIR)" && zip -qr "$(ALLINONE_IPA)" Payload/
-	mv "$(BUILD_DIR)/$(ALLINONE_IPA)" ./
+	cp -R "$(BUILD_DIR)/$(APP)" "$(BUILD_DIR)/Payload/"
+	cd "$(BUILD_DIR)" && zip -qr "$(IPA)" Payload/
+	mv "$(BUILD_DIR)/$(IPA)" ./
 	rm -rf "$(BUILD_DIR)/Payload"
-	@echo "✅ $(ALLINONE_IPA)"
+	@echo "✅ $(IPA)"
 
 # ──────────────────────────────────────────────
 # The control page without reinstalling (docs/remote-control.md, "Page
@@ -302,21 +89,24 @@ page-push:
 	swift Scripts/page-update.swift "$$OUT"; \
 	python3 Scripts/loopctrl_rpc.py --host "$(HOST)" call page_update @"$$OUT"
 
+# Device Hub chrome renders for /remote. Xcode ships the source PDFs; the
+# derived PNGs are gitignored, so this is a no-op warning without Xcode.
+chrome:
+	@./Scripts/build-device-chrome.sh
+
 # ──────────────────────────────────────────────
 clean:
 	rm -rf $(DERIVED_DATA)
-	rm -f LoopCtrl.ipa LoopCtrl-Dev.ipa $(MAIN_IPA) $(RUNNER_IPA) LoopCtrl-AllInOne.ipa
+	rm -f $(IPA) LoopCtrl.ipa
 	@echo "✅ Cleaned"
 
 help:
 	@echo "LoopCtrl Build System"
 	@echo ""
-	@echo "  make ipa     Build + package LoopCtrl.ipa (the default build, what releases ship)"
+	@echo "  make ipa     Build + package $(IPA) (the only app)"
 	@echo "  make ipa UNSIGNED=1   Same, ad-hoc signed (no team/device needed)"
-	@echo "  make ipa UNSIGNED=1 DEV=1   A test build: .dev bundle id, LoopCtrl-Dev.ipa"
-	@echo "  make ipa-twoapp   Older two-app build: LoopCtrl-TwoApp.ipa + LoopCtrlUITests-Runner.ipa"
-	@echo "  make build   Build the two-app targets with Xcode signing (used by ipa-twoapp)"
-	@echo "  Scripts/package-release.sh [--two-app]   Strip profiles/team ids into release/"
+	@echo "  make build   Build the app without packaging"
+	@echo "  Scripts/package-release.sh   Strip profiles/team ids into release/"
 	@echo "  make clean   Remove build artifacts"
 
 # The idevice xcframework is built from source with Patches/idevice applied

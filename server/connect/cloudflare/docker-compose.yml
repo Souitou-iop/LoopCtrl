@@ -1,0 +1,35 @@
+# LoopCtrl relay published through a Cloudflare Tunnel, behind Cloudflare Access.
+# See README.md. No port is published: the only way in is the tunnel.
+#
+#   cp relay.env.example relay.env && cp cloudflare.env.example cloudflare.env
+#   $EDITOR relay.env cloudflare.env
+#   install -d -m 0700 -o 65532 -g 65532 state       # the relay image runs as uid 65532
+#   docker compose up -d
+services:
+  relay:
+    image: ghcr.io/souitou-iop/loopctrl-relay:${RELAY_VERSION:-latest}
+    container_name: loopctrl-relay
+    restart: unless-stopped
+    env_file: relay.env
+    environment:
+      # cloudflared reaches the relay from this compose network. Its
+      # CF-Connecting-IP (the real client) is believed from here only.
+      LOOPCTRL_RELAY_TRUSTED_PROXIES: ${RELAY_TRUSTED_PROXIES:-172.16.0.0/12}
+    expose:
+      - "8787"
+    volumes:
+      - ./state:/data
+    logging:
+      driver: json-file
+      options: { max-size: 10m, max-file: "3" }
+
+  cloudflared:
+    image: cloudflare/cloudflared:${CLOUDFLARED_VERSION:-latest}
+    container_name: loopctrl-cloudflared
+    restart: unless-stopped
+    # Remotely managed tunnel: the public hostname -> http://relay:8787 is set
+    # in the Zero Trust dashboard (README step 3). TUNNEL_TOKEN comes from there.
+    command: tunnel --no-autoupdate run
+    env_file: cloudflare.env
+    depends_on:
+      - relay
