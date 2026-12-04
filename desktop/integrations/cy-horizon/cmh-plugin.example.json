@@ -1,0 +1,178 @@
+{
+  "schema": 1,
+  "id": "loopctrl-phone",
+  "name": "LoopCtrl 手机控制",
+  "description": "让外贸船员或 Becky 派出的会话安全操作真实的 iOS 手机（WhatsApp、社媒、商城与远程机房设备）。",
+  "kind": "mcp",
+  "entry": {
+    "transport": "stdio",
+    "command": "loopctrl-desktop",
+    "args": ["mcp", "--profile", "compact", "--policy", "payments_messages_deletions"]
+  },
+  "permissions": {
+    "net": [],
+    "fs": [],
+    "secrets": [],
+    "browser": false,
+    "outbound": false
+  },
+  "ai": {
+    "catalog": "连接并操作真实 iPhone 完成外贸沟通、社媒跟进与订单核验（内置银行App屏蔽与防误触保护）。",
+    "instructions": "先调用 phone_devices 或 phone_connect 申请手机租约；每次操作后根据返回的屏幕元素 [ref] 决策；遇到 approval_pending 时等待用户批复后携带 approval_id 重试；任务结束务必调用 phone_release。"
+  },
+  "tools": [
+    {
+      "name": "phone_devices",
+      "title": "列出手机设备",
+      "description": "列出当前已连接或通过自建中继在线的手机设备及状态。",
+      "risk": "read",
+      "timeoutMs": 10000,
+      "parameters": { "type": "object", "properties": {}, "required": [] }
+    },
+    {
+      "name": "phone_connect",
+      "title": "申请手机租约",
+      "description": "锁定一台手机用于当前外贸任务并返回首屏元素树。",
+      "risk": "internal",
+      "timeoutMs": 30000,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "device": { "type": "string", "description": "设备 ID 或名称，单台设备时可省略" },
+          "task": { "type": "string", "description": "一句话任务说明" },
+          "read_only": { "type": "boolean", "description": "是否以只读模式运行" }
+        },
+        "required": ["task"]
+      }
+    },
+    {
+      "name": "phone_observe",
+      "title": "读取当前屏幕",
+      "description": "获取当前屏幕界面树，必要时附带 JPEG 截图。",
+      "risk": "read",
+      "timeoutMs": 15000,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "device": { "type": "string", "description": "设备 ID 或名称" },
+          "screenshot": { "type": "boolean", "description": "是否返回截图" }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "phone_tap",
+      "title": "点击屏幕元素",
+      "description": "按元素编号 ref 或屏幕坐标 (x,y) 点击控件。",
+      "risk": "internal",
+      "timeoutMs": 60000,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "device": { "type": "string", "description": "设备 ID 或名称" },
+          "ref": { "type": "integer", "description": "屏幕元素编号" },
+          "x": { "type": "number", "description": "横坐标（点）" },
+          "y": { "type": "number", "description": "纵坐标（点）" },
+          "intent": { "type": "string", "description": "点击目的说明" },
+          "approval_id": { "type": "string", "description": "待审批放行后的审批编号" }
+        },
+        "required": []
+      }
+    },
+    {
+      "name": "phone_type",
+      "title": "输入文字",
+      "description": "向当前聚焦输入框或指定 ref 输入文本（自动拦截密码/验证码框）。",
+      "risk": "internal",
+      "timeoutMs": 60000,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "device": { "type": "string", "description": "设备 ID 或名称" },
+          "text": { "type": "string", "description": "要输入的文字" },
+          "ref": { "type": "integer", "description": "目标输入框编号" },
+          "clear": { "type": "boolean", "description": "输入前是否清空" },
+          "submit": { "type": "boolean", "description": "是否提交回车" },
+          "approval_id": { "type": "string", "description": "待审批放行后的审批编号" }
+        },
+        "required": ["text"]
+      }
+    },
+    {
+      "name": "phone_swipe",
+      "title": "滑动屏幕",
+      "description": "按方向 (up/down/left/right) 滑动页面浏览列表。",
+      "risk": "internal",
+      "timeoutMs": 20000,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "device": { "type": "string", "description": "设备 ID 或名称" },
+          "direction": { "type": "string", "description": "滑动方向", "enum": ["up", "down", "left", "right"] }
+        },
+        "required": ["direction"]
+      }
+    },
+    {
+      "name": "phone_key",
+      "title": "按设备按键",
+      "description": "触发主屏幕 home、返回 back、回车 enter 等按键。",
+      "risk": "internal",
+      "timeoutMs": 15000,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "device": { "type": "string", "description": "设备 ID 或名称" },
+          "key": { "type": "string", "description": "按键名称", "enum": ["home", "back", "enter", "delete", "escape"] }
+        },
+        "required": ["key"]
+      }
+    },
+    {
+      "name": "phone_launch",
+      "title": "打开应用",
+      "description": "按名称或 Bundle ID 打开手机上的应用（屏蔽银行与钱包应用）。",
+      "risk": "internal",
+      "timeoutMs": 20000,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "device": { "type": "string", "description": "设备 ID 或名称" },
+          "app": { "type": "string", "description": "应用名称或 Bundle ID" }
+        },
+        "required": ["app"]
+      }
+    },
+    {
+      "name": "phone_handoff",
+      "title": "等待人工交还",
+      "description": "当人工接管屏幕或需要人工处理验证码/登录时暂停等待交还。",
+      "risk": "internal",
+      "timeoutMs": 120000,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "device": { "type": "string", "description": "设备 ID 或名称" },
+          "reason": { "type": "string", "description": "需要人工接管的原因" }
+        },
+        "required": ["reason"]
+      }
+    },
+    {
+      "name": "phone_release",
+      "title": "结束任务并释放手机",
+      "description": "任务完成或中止后释放手机租约。",
+      "risk": "internal",
+      "timeoutMs": 10000,
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "device": { "type": "string", "description": "设备 ID 或名称" },
+          "outcome": { "type": "string", "description": "结束状态", "enum": ["done", "failed", "partial", "cancelled"] },
+          "summary": { "type": "string", "description": "任务总结" }
+        },
+        "required": []
+      }
+    }
+  ]
+}

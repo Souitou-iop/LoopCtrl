@@ -2,6 +2,12 @@ import Foundation
 import Network
 import os
 import QuartzCore
+#if canImport(MediaPlayer)
+import MediaPlayer
+#endif
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
 
 #if canImport(IDevice)
 import IDevice
@@ -68,6 +74,10 @@ final class CoreDeviceInput {
     private var lastSessionActivity = Date.distantPast
     /// Somebody is watching: keep the gate open past the idle timer.
     private var displayWanted = false
+    private var videoWanted = false
+    /// Number of /stream subscribers receiving CoreDeviceSystemAudio. An
+    /// audio listener keeps the same display gate alive as a video viewer.
+    private var audioListeners = 0
     private var displayYielded = false
     /// iOS refused the display gate because a camera or microphone is in use
     /// (CoreDevice error 9022, or the display service's audio capture failing,
@@ -78,6 +88,8 @@ final class CoreDeviceInput {
     private static let blockPollInterval: TimeInterval = 2.5
     private var readerThread: Thread?
     private var readerDone: DispatchSemaphore?
+    private var audioReaderThread: Thread?
+    private var audioReaderDone: DispatchSemaphore?
     private let readerLock = NSLock()
     private var readerStop = false
     private var readerAlive = false
@@ -91,6 +103,8 @@ final class CoreDeviceInput {
     /// this, a stream lane's recovery timer, an in-flight RPC or a path
     /// change re-opened the session right after Stop released it.
     private var serviceStopped = false
+    private var savedMediaVolume: Float?
+    private var phoneMuted = false
 
     private init() {
         // Interface changes clear a failure cooldown: the LocalDevVPN loopback
@@ -526,6 +540,8 @@ final class CoreDeviceInput {
     /// A session just came up after being down: lanes that fell back to
     /// screenshots can go native again.
     static var onSessionRecovered: (() -> Void)?
+    /// Raw AAC-ELD access units from CoreDeviceSystemAudio at 48 kHz stereo.
+    static var onAudioFrame: ((Data, UInt64) -> Void)?
     /// Input became blocked by a camera or microphone in use (true), or the
     /// block cleared (false).
     static var onInputBlocked: ((Bool) -> Void)?
@@ -549,12 +565,30 @@ final class CoreDeviceInput {
     /// HID gate's media stream, so input events stay authenticated too.
     func startDisplay() -> Bool {
         queue.sync {
+            videoWanted = true
             displayWanted = true
             // A close scheduled when the last viewer left must not take the
             // stream away from this one.
             gateWorkItem?.cancel()
             guard ensureSession(), ensureGate() else {
+                videoWanted = false
                 displayWanted = false
+                return false
+            }
+            return true
+        }
+    }
+
+    /// Register one audio subscriber. Audio and video share the CoreDevice
+    /// display gate, so this also prevents the 120-second idle close.
+    func startAudio() -> Bool {
+        queue.sync {
+            audioListeners += 1
+            displayWanted = true
+            gateWorkItem?.cancel()
+            guard ensureSession(), ensureGate() else {
+                audioListeners = max(0, audioListeners - 1)
+                displayWanted = videoWanted || audioListeners > 0
                 return false
             }
             return true
@@ -564,9 +598,72 @@ final class CoreDeviceInput {
     /// Stop asking for the display stream; the gate closes after its idle.
     func stopDisplay() {
         queue.sync {
-            displayWanted = false
+            videoWanted = false
+            displayWanted = audioListeners > 0
             scheduleGateIdle()
         }
+    }
+
+    /// Remove one audio subscriber and let the shared gate idle when no
+    /// display or audio listener remains.
+    func stopAudio() {
+        queue.sync {
+            audioListeners = max(0, audioListeners - 1)
+            displayWanted = videoWanted || audioListeners > 0
+            scheduleGateIdle()
+        }
+    }
+
+    /// Mute and restore the phone's media output without touching the Ring /
+    /// Silent switch. MPVolumeView is the precise path on-device. The HID
+    /// volume-down/up fallback is used only when the system slider is absent.
+    func setPhoneMuted(_ muted: Bool) -> Bool {
+        queue.sync {
+            if muted == phoneMuted { return true }
+            if muted {
+                savedMediaVolume = Self.currentMediaVolume()
+            }
+            let target = muted ? Float(0) : (savedMediaVolume ?? Float(0))
+            guard setMediaVolumeLocked(target) else {
+                let usage: UInt64 = muted ? 0xEA : 0xE9
+                let applied = (0..<16).allSatisfy { _ in
+                    let down = runCall { hid in hid_indigo_send_button(hid, 0x0C, usage, 1) }
+                    return down && runCall { hid in hid_indigo_send_button(hid, 0x0C, usage, 2) }
+                }
+                guard applied else { return false }
+                phoneMuted = muted
+                if !muted { savedMediaVolume = nil }
+                return true
+            }
+            phoneMuted = muted
+            if !muted { savedMediaVolume = nil }
+            return true
+        }
+    }
+
+    var isPhoneMuted: Bool { queue.sync { phoneMuted } }
+
+    private static func currentMediaVolume() -> Float? {
+        #if canImport(AVFoundation)
+        return AVAudioSession.sharedInstance().outputVolume
+        #else
+        return nil
+        #endif
+    }
+
+    private func setMediaVolumeLocked(_ value: Float) -> Bool {
+        #if canImport(MediaPlayer)
+        let apply = {
+            let view = MPVolumeView(frame: .zero)
+            guard let slider = view.subviews.compactMap({ $0 as? UISlider }).first else { return false }
+            slider.value = min(max(value, 0), 1)
+            slider.sendActions(for: .valueChanged)
+            return true
+        }
+        return Thread.isMainThread ? apply() : DispatchQueue.main.sync(execute: apply)
+        #else
+        return false
+        #endif
     }
 
     /// Stop now rather than after the idle delay. Camera-safe mode uses this:
@@ -574,6 +671,8 @@ final class CoreDeviceInput {
     func stopDisplayNow() {
         queue.sync {
             displayWanted = false
+            videoWanted = false
+            audioListeners = 0
             gateWorkItem?.cancel()
             closeGate()
         }
@@ -589,6 +688,8 @@ final class CoreDeviceInput {
     func shutdown() {
         queue.sync {
             displayWanted = false
+            videoWanted = false
+            audioListeners = 0
             gateWorkItem?.cancel()
             gateWorkItem = nil
             teardownAll(cooldown: false)
@@ -995,6 +1096,16 @@ final class CoreDeviceInput {
         thread.qualityOfService = .userInitiated
         readerThread = thread
         thread.start()
+        let audioDone = DispatchSemaphore(value: 0)
+        audioReaderDone = audioDone
+        let audioThread = Thread { [weak self] in
+            self?.audioReadLoop(gate)
+            audioDone.signal()
+        }
+        audioThread.name = "loopctrl.coredevice-audio"
+        audioThread.qualityOfService = .userInitiated
+        audioReaderThread = audioThread
+        audioThread.start()
     }
 
     private func stopReader() {
@@ -1002,8 +1113,11 @@ final class CoreDeviceInput {
         readerStop = true
         readerLock.unlock()
         _ = readerDone?.wait(timeout: .now() + 1)
+        _ = audioReaderDone?.wait(timeout: .now() + 1)
         readerThread = nil
         readerDone = nil
+        audioReaderThread = nil
+        audioReaderDone = nil
     }
 
     private func readerStopped() -> Bool {
@@ -1051,6 +1165,26 @@ final class CoreDeviceInput {
             idevice_bytes_free(data, length)
             if frameBase == nil { frameBase = UInt64(CACurrentMediaTime() * 1_000_000) }
             deliver(frame, gate: gate, micros: (frameBase ?? 0) + timestamp)
+        }
+    }
+
+    /// Read raw AAC-ELD access units on a separate thread so video delivery
+    /// and input never wait behind audio packet timing.
+    private func audioReadLoop(_ gate: OpaquePointer) {
+        while !readerStopped() {
+            var data: UnsafeMutablePointer<UInt8>?
+            var length: UInt = 0
+            var timestamp: UInt64 = 0
+            let error = display_gate_read_audio_rsd(gate, 200, &data, &length, &timestamp)
+            if let error {
+                let message = errorMessage(error)
+                Self.onDebug?("audio read failed: \(message)")
+                break
+            }
+            guard let data, length > 0 else { continue }
+            let frame = Data(bytes: data, count: Int(length))
+            idevice_bytes_free(data, length)
+            Self.onAudioFrame?(frame, timestamp)
         }
     }
 
@@ -1274,6 +1408,7 @@ final class CoreDeviceInput {
     private static let log = Logger(subsystem: "top.ebato.loopctrl", category: "coredevice-input")
     static var onDisplayFrame: ((Data, Bool, UInt64) -> Void)?
     static var onDisplayConfig: ((Data) -> Void)?
+    static var onAudioFrame: ((Data, UInt64) -> Void)?
     func probeTunnel() -> Bool { false }
     /// Diagnostics for the runner's log (the app's own os_log doesn't reach
     /// the RPC logs view).
@@ -1289,7 +1424,9 @@ final class CoreDeviceInput {
     var displayIsAlive: Bool { false }
     func setDisplayYielded(_ yielded: Bool) {}
     func startDisplay() -> Bool { false }
+    func startAudio() -> Bool { false }
     func stopDisplay() {}
+    func stopAudio() {}
     func stopDisplayNow() {}
     func shutdown() {}
     func setServiceStopped(_ stopped: Bool) {}
@@ -1308,6 +1445,8 @@ final class CoreDeviceInput {
     func button(usagePage: UInt64, usage: UInt64, holdMs: Int) -> Bool { false }
     func buttonEvent(usagePage: UInt64, usage: UInt64, down: Bool) -> Bool { false }
     func key(usage: UInt64) -> Bool { false }
+    func setPhoneMuted(_ muted: Bool) -> Bool { false }
+    var isPhoneMuted: Bool { false }
     var usable: Bool { false }
     func status() -> Status {
         Status(state: "unavailable", input: "xctest", reason: "not linked")

@@ -1,0 +1,390 @@
+diff --git a/ffi/src/core_device/display_stream.rs b/ffi/src/core_device/display_stream.rs
+index f3b32e6..c930f88 100644
+--- a/ffi/src/core_device/display_stream.rs
++++ b/ffi/src/core_device/display_stream.rs
+@@ -9,9 +9,9 @@
+ // `clientSessionID`.
+ 
+ use idevice::core_device::display_stream::{
+-    CallInfoBlob, DisplayServiceClient, HevcDepacketizer, RtpPacket, build_frame_ack,
+-    build_liveness, build_pli, build_rctl, build_screen_audio_offer, build_screen_video_offer,
+-    build_start_audio_parameters, build_start_video_parameters, is_rtcp,
++    CallInfoBlob, DisplayServiceClient, HevcDepacketizer, RtpPacket, audio_access_units,
++    build_frame_ack, build_liveness, build_pli, build_rctl, build_screen_audio_offer,
++    build_screen_video_offer, build_start_audio_parameters, build_start_video_parameters, is_rtcp,
+ };
+ use idevice::{IdeviceError, ReadWrite};
+ 
+@@ -52,7 +52,7 @@ const CLIENT_SUPPORTED_FEATURES: u64 = 140;
+ ))]
+ pub struct DisplayGateHandle {
+     client: DisplayServiceClient<Box<dyn ReadWrite>>,
+-    _audio_udp: idevice::tcp::handle::UdpSocketHandle,
++    audio: std::sync::Mutex<AudioStreamState>,
+     video_udp: idevice::tcp::handle::UdpSocketHandle,
+     depacketizer: HevcDepacketizer,
+     /// The SSRC this endpoint declared in the offer; RTCP feedback names it.
+@@ -72,6 +72,46 @@ pub struct DisplayGateHandle {
+     frame_clock: Option<(u32, u64)>,
+ }
+ 
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++struct AudioStreamState {
++    audio_udp: idevice::tcp::handle::UdpSocketHandle,
++    /// The host SSRC from the audio answer's RemoteSSRC, used for RTCP RR.
++    our_ssrc: u32,
++    /// The device SSRC from LocalSSRC, used to reject unrelated RTP.
++    media_ssrc: Option<u32>,
++    /// The device RTCP destination from streamConfig.SourcePort.
++    source_port: Option<u16>,
++    /// The payload type selected by streamConfig.TxPayloadType.
++    payload_type: Option<u8>,
++    pending: std::collections::VecDeque<(u32, Vec<u8>)>,
++    clock: Option<(u32, u64)>,
++    last_report: std::time::Instant,
++    received: u32,
++    lost: u32,
++    have_seq: bool,
++    last_seq: u16,
++}
++
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++fn stream_config_value(answer: &plist::Value, key: &str) -> Option<u64> {
++    answer
++        .as_dictionary()
++        .and_then(|value| value.get("connection"))
++        .and_then(plist::Value::as_dictionary)
++        .and_then(|value| value.get("streamConfig"))
++        .and_then(plist::Value::as_dictionary)
++        .and_then(|value| value.get(key))
++        .and_then(plist::Value::as_unsigned_integer)
++}
++
+ /// End media streams left by this paired host's previous process. A stopped
+ /// media service may close its channel instead of replying.
+ ///
+@@ -180,7 +220,16 @@ pub unsafe extern "C" fn display_gate_start_rsd(
+                 CLIENT_SUPPORTED_FEATURES,
+                 client_session_id,
+             );
+-            client.start_media_stream(audio_params).await?;
++            let audio_answer = client.start_media_stream(audio_params).await?;
++            let audio_our_ssrc = stream_config_value(&audio_answer, "RemoteSSRC")
++                .and_then(|value| u32::try_from(value).ok())
++                .unwrap_or_else(|| uuid::Uuid::new_v4().as_u128() as u32);
++            let audio_media_ssrc = stream_config_value(&audio_answer, "LocalSSRC")
++                .and_then(|value| u32::try_from(value).ok());
++            let audio_source_port = stream_config_value(&audio_answer, "SourcePort")
++                .and_then(|value| u16::try_from(value).ok());
++            let audio_payload_type = stream_config_value(&audio_answer, "TxPayloadType")
++                .and_then(|value| u8::try_from(value).ok());
+ 
+             // Start the video stream on the same session. The SSRC declared in the
+             // offer must match the RTCP sender SSRC if sending feedback; we never
+@@ -211,7 +260,20 @@ pub unsafe extern "C" fn display_gate_start_rsd(
+ 
+             Ok(DisplayGateHandle {
+                 client,
+-                _audio_udp: audio_udp,
++                audio: std::sync::Mutex::new(AudioStreamState {
++                    audio_udp,
++                    our_ssrc: audio_our_ssrc,
++                    media_ssrc: audio_media_ssrc,
++                    source_port: audio_source_port,
++                    payload_type: audio_payload_type,
++                    pending: std::collections::VecDeque::new(),
++                    clock: None,
++                    last_report: std::time::Instant::now(),
++                    received: 0,
++                    lost: 0,
++                    have_seq: false,
++                    last_seq: 0,
++                }),
+                 video_udp,
+                 depacketizer: HevcDepacketizer::new(),
+                 our_ssrc,
+@@ -446,6 +508,181 @@ pub unsafe extern "C" fn display_gate_read_frame_rsd(
+     }
+ }
+ 
++/// Reads one raw AAC-ELD access unit from CoreDeviceSystemAudio. The RTP
++/// payload type and media SSRC are filtered against the negotiated audio
++/// answer when the device provides them. `timestamp_micros` is monotonic from
++/// the first audio packet at the negotiated 48 kHz clock.
++///
++/// The returned bytes are freed with [`idevice_bytes_free`]. A timeout returns
++/// success with a null data pointer, matching the display reader contract.
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn display_gate_read_audio_rsd(
++    handle: *mut DisplayGateHandle,
++    timeout_ms: u32,
++    data: *mut *mut u8,
++    len: *mut usize,
++    timestamp_micros: *mut u64,
++) -> *mut IdeviceFfiError {
++    if handle.is_null() || data.is_null() || len.is_null() || timestamp_micros.is_null() {
++        return ffi_err!(IdeviceError::FfiInvalidArg);
++    }
++    unsafe {
++        *data = std::ptr::null_mut();
++        *len = 0;
++        *timestamp_micros = 0;
++    }
++    let gate = unsafe { &*handle };
++    let result: Result<Option<(u32, Vec<u8>)>, IdeviceError> = run_sync_local(async {
++        let mut audio = gate
++            .audio
++            .lock()
++            .map_err(|_| IdeviceError::InternalError("audio state lock poisoned".into()))?;
++        if let Some(frame) = audio.pending.pop_front() {
++            return Ok(Some(frame));
++        }
++        let deadline = tokio::time::Instant::now()
++            + std::time::Duration::from_millis(timeout_ms.max(1) as u64);
++        loop {
++            if let Some(port) = audio.source_port {
++                if audio.last_report.elapsed().as_secs() >= 1 {
++                    let fraction_lost = if audio.received > 0 && audio.lost > 0 {
++                        (audio.lost.saturating_mul(256) / audio.received.saturating_add(audio.lost))
++                            .min(255) as u8
++                    } else {
++                        0
++                    };
++                    let report = idevice::core_device::display_stream::build_receiver_report(
++                        audio.our_ssrc,
++                        &[idevice::core_device::display_stream::ReportBlock {
++                            source_ssrc: audio.media_ssrc.unwrap_or(0),
++                            fraction_lost,
++                            cumulative_lost: audio.lost,
++                            highest_seq: audio.last_seq as u32,
++                            ..Default::default()
++                        }],
++                    );
++                    let mut report = report;
++                    report.extend_from_slice(&idevice::core_device::display_stream::build_sdes(
++                        audio.our_ssrc,
++                        "loopctrl",
++                    ));
++                    audio
++                        .audio_udp
++                        .send_to(port, report)
++                        .await
++                        .map_err(|error| {
++                            IdeviceError::InternalError(format!("send audio RR: {error:?}"))
++                        })?;
++                    audio.last_report = std::time::Instant::now();
++                }
++            }
++            let datagram = match tokio::time::timeout_at(deadline, audio.audio_udp.recv()).await {
++                Ok(Ok(datagram)) => datagram,
++                Ok(Err(error)) => {
++                    return Err(IdeviceError::InternalError(format!(
++                        "audio udp recv: {error:?}"
++                    )));
++                }
++                Err(_) => return Ok(None),
++            };
++            if is_rtcp(&datagram.data) {
++                continue;
++            }
++            let Some(packet) = RtpPacket::parse(&datagram.data) else {
++                continue;
++            };
++            if audio
++                .payload_type
++                .is_some_and(|payload_type| packet.payload_type != payload_type)
++            {
++                continue;
++            }
++            if let Some(media_ssrc) = audio.media_ssrc {
++                if media_ssrc != packet.ssrc {
++                    continue;
++                }
++            } else {
++                audio.media_ssrc = Some(packet.ssrc);
++            }
++            audio.source_port.get_or_insert(datagram.source_port);
++            if audio.have_seq {
++                let delta = packet.sequence_number.wrapping_sub(audio.last_seq);
++                if delta == 0 || delta >= 0x8000 {
++                    continue;
++                }
++                if delta > 1 {
++                    audio.lost = audio.lost.saturating_add(u32::from(delta - 1));
++                }
++            }
++            audio.last_seq = packet.sequence_number;
++            audio.have_seq = true;
++            audio.received = audio.received.saturating_add(1);
++            for (index, frame) in audio_access_units(packet.payload).into_iter().enumerate() {
++                audio.pending.push_back((
++                    packet.timestamp.wrapping_add(index as u32 * 480),
++                    frame.to_vec(),
++                ));
++            }
++            if let Some(frame) = audio.pending.pop_front() {
++                return Ok(Some(frame));
++            }
++        }
++    });
++    match result {
++        Ok(Some((timestamp, bytes))) => {
++            let mut audio = match gate.audio.lock() {
++                Ok(audio) => audio,
++                Err(_) => {
++                    return ffi_err!(IdeviceError::InternalError(
++                        "audio state lock poisoned".into()
++                    ));
++                }
++            };
++            let elapsed = audio
++                .clock
++                .map(|(previous, elapsed)| elapsed + timestamp.wrapping_sub(previous) as u64)
++                .unwrap_or(0);
++            audio.clock = Some((timestamp, elapsed));
++            unsafe {
++                *timestamp_micros = elapsed * 1_000_000 / 48_000;
++                hand_out(bytes, data, len);
++            }
++            std::ptr::null_mut()
++        }
++        Ok(None) => std::ptr::null_mut(),
++        Err(error) => ffi_err!(error),
++    }
++}
++
++/// The negotiated audio source port, or zero before the audio answer supplies
++/// one. It is the destination for RTCP receiver reports.
++#[cfg(all(
++    feature = "core_device",
++    feature = "core_device_proxy",
++    feature = "rsd"
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn display_gate_audio_source_port_rsd(
++    handle: *const DisplayGateHandle,
++) -> u16 {
++    if handle.is_null() {
++        return 0;
++    }
++    unsafe {
++        (*handle)
++            .audio
++            .lock()
++            .ok()
++            .and_then(|audio| audio.source_port)
++            .unwrap_or(0)
++    }
++}
++
+ /// Whether RTP or RTCP has arrived recently, including on a still screen.
+ ///
+ /// # Safety
+diff --git a/idevice/src/services/core_device/display_stream/mod.rs b/idevice/src/services/core_device/display_stream/mod.rs
+index ba4dc2f..1bde2bf 100644
+--- a/idevice/src/services/core_device/display_stream/mod.rs
++++ b/idevice/src/services/core_device/display_stream/mod.rs
+@@ -32,4 +32,4 @@ pub use rtcp::{
+     ReportBlock, SenderReport, build_fir, build_frame_ack, build_keyframe_request, build_liveness,
+     build_pli, build_rctl, build_receiver_report, build_sdes, is_rtcp,
+ };
+-pub use rtp::RtpPacket;
++pub use rtp::{RtpPacket, audio_access_units};
+diff --git a/idevice/src/services/core_device/display_stream/negotiation.rs b/idevice/src/services/core_device/display_stream/negotiation.rs
+index a3eeefb..0e1fd7a 100644
+--- a/idevice/src/services/core_device/display_stream/negotiation.rs
++++ b/idevice/src/services/core_device/display_stream/negotiation.rs
+@@ -106,7 +106,10 @@ pub struct EncodeDecodeFeatures {
+ }
+ 
+ pub const STREAM_GROUP_SCREEN: u32 = 3;
+-pub const SCREEN_FLS: &[u8] = b"FLS;VRAE:0;SW:1;";
++/// Shared screen encoder optimization used by CoreDevice and Pinky. VRAE:0
++/// forbids resolution adaptation, which makes the device drop or smear frames
++/// under motion when it reaches the negotiated bitrate cap.
++pub const SCREEN_FLS: &[u8] = b"FLS;SW:1;";
+ 
+ /// So we're using a different on than Device Hub, but this seems to stop screen tearing,
+ /// so we'll use this one instead.
+diff --git a/idevice/src/services/core_device/display_stream/rtp.rs b/idevice/src/services/core_device/display_stream/rtp.rs
+index 7de0f77..619db13 100644
+--- a/idevice/src/services/core_device/display_stream/rtp.rs
++++ b/idevice/src/services/core_device/display_stream/rtp.rs
+@@ -28,6 +28,43 @@ pub struct RtpPacket<'a> {
+     pub payload: &'a [u8],
+ }
+ 
++/// Split an AAC-ELD RTP payload into raw access units. CoreDevice normally
++/// uses the RFC 3640 AU-header section, while some iOS releases send one raw
++/// access unit directly. Keeping the fallback preserves both wire forms.
++pub fn audio_access_units(payload: &[u8]) -> Vec<&[u8]> {
++    if payload.len() < 4 {
++        return vec![payload];
++    }
++    let header_bits = u16::from_be_bytes([payload[0], payload[1]]) as usize;
++    if header_bits == 0 || header_bits % 16 != 0 {
++        return vec![payload];
++    }
++    let header_bytes = header_bits / 8;
++    let data_at = 2 + header_bytes;
++    if data_at > payload.len() || 2 + header_bytes > payload.len() {
++        return vec![payload];
++    }
++    let count = header_bits / 16;
++    let mut out = Vec::with_capacity(count);
++    let mut data_at = data_at;
++    for i in 0..count {
++        let header_at = 2 + i * 2;
++        let Some(header) = payload.get(header_at..header_at + 2) else {
++            return vec![payload];
++        };
++        let size = (u16::from_be_bytes([header[0], header[1]]) >> 3) as usize;
++        if size == 0 || data_at + size > payload.len() {
++            return vec![payload];
++        }
++        out.push(&payload[data_at..data_at + size]);
++        data_at += size;
++    }
++    if data_at != payload.len() || out.is_empty() {
++        return vec![payload];
++    }
++    out
++}
++
+ impl<'a> RtpPacket<'a> {
+     /// Parse an RTP packet from a UDP datagram. Returns `None` if malformed.
+     pub fn parse(buf: &'a [u8]) -> Option<Self> {
+@@ -132,4 +169,20 @@ mod tests {
+         assert_eq!(p.ext_data, &[0xAA, 0xBB, 0xCC, 0xDD]);
+         assert_eq!(p.payload, &[0x01, 0x02]);
+     }
++
++    #[test]
++    fn parses_aac_eld_au_headers_and_raw_fallback() {
++        let mut payload = vec![0, 16, 0, 16];
++        payload.extend_from_slice(&[0xaa, 0xbb]);
++        assert_eq!(audio_access_units(&payload), vec![&[0xaa, 0xbb][..]]);
++        assert_eq!(audio_access_units(&[0xcc, 0xdd]), vec![&[0xcc, 0xdd][..]]);
++    }
++
++    #[test]
++    fn rejects_truncated_aac_eld_au_headers() {
++        assert_eq!(
++            audio_access_units(&[0, 16, 0, 16, 0xaa]),
++            vec![&[0, 16, 0, 16, 0xaa][..]]
++        );
++    }
+ }

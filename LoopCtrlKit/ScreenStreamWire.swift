@@ -69,7 +69,7 @@ struct ScreenStreamRequest {
 /// iv = 0x00000000 || be64(counter) and the type byte as associated data.
 final class ScreenStreamSealer {
     enum Kind: UInt8 {
-        case hello = 0, config = 1, frame = 2, state = 3, action = 4
+        case hello = 0, config = 1, frame = 2, state = 3, action = 4, audio = 5
     }
 
     static let keyLabel = "loopctrl-stream-v1"
@@ -122,6 +122,17 @@ final class ScreenStreamSealer {
         payload.append(SecureEnvelope.be64(timestampMicros))
         payload.append(accessUnit)
         return message(.frame, payload)
+    }
+
+    /// flags u8 | ts u64 (monotonic microseconds) | raw AAC-ELD access unit.
+    /// Kind 5 is additive, so readers that only understand kinds 0...4 can
+    /// continue to decode the video stream and skip the audio message.
+    func audio(timestampMicros: UInt64, flags: UInt8 = 0, accessUnit: Data) -> Data? {
+        var payload = Data(capacity: 9 + accessUnit.count)
+        payload.append(flags)
+        payload.append(SecureEnvelope.be64(timestampMicros))
+        payload.append(accessUnit)
+        return message(.audio, payload)
     }
 
 

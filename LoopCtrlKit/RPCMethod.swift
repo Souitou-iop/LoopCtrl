@@ -82,6 +82,20 @@ struct RPCMethodRegistry {
             returns: "Object with point_width/point_height (tap space), pixel_width/pixel_height (screenshot space), scale, a 'hint' string, plus server_version (semver), protocol_version (int), capabilities (array of feature tags, e.g. envelope_v1, stream_ticket, find_element_ref, clear_text, page, stop_server), actions (map of method name → boolean; false means this engine/device cannot run it), action_reasons (why an action is false), skill_version + skill_update_hint (if the device's skill_version is newer than your SKILL.md frontmatter, update before anything else — the hint has the commands), and a 'system' object of live health: thermal_state, low_power_mode, total_memory_mb, processor_count, process_memory_mb, process_cpu_percent, system_free_memory_mb?, disk_total_mb, disk_free_mb, disk_available_now_mb, disk_used_percent, battery_percent?, battery_state?. Keys the sandbox refuses are absent rather than zero. NOTE: process_cpu_percent is THIS runner's usage (can exceed 100% across cores), not system-wide — iOS does not expose global CPU. disk_free_mb matches what Settings shows (counts purgeable space); disk_available_now_mb is the stricter figure."
         ),
         RPCMethodDef(
+            name: "audio_capabilities",
+            description: "Report the native CoreDeviceSystemAudio path. When the display gate is available, /stream can carry raw AAC-ELD audio frames at 48 kHz stereo as kind 5. The Ring/Silent switch does not mute media output.",
+            params: [],
+            returns: "{audioStream:boolean, mode:'CoreDeviceSystemAudio', sample_rate:48000, channels:2, phone_muted:boolean}"
+        ),
+        RPCMethodDef(
+            name: "phone_muted",
+            description: "Mute or restore media volume for CoreDeviceSystemAudio using the system media-volume slider, with a HID volume fallback when the slider is unavailable. This does not change the physical Ring/Silent switch.",
+            params: [
+                RPCParamDef(name: "muted", type: "boolean", required: true, description: "true sets media volume to zero; false restores the saved media volume")
+            ],
+            returns: "{muted:boolean, applied:boolean, mode:'media_volume'}"
+        ),
+        RPCMethodDef(
             name: "ax_probe",
             description: "Read the on-device accessibility tree through CoreDevice's remoteAXService (the same service Xcode's Device Hub uses). This is the no-XCTest path: it does not enable Automation Mode and does not show the Automation Running overlay. Returns elements with frames in POINTS. Used to verify the no-overlay engine; prefer page_source for normal agent work.",
             params: [
@@ -631,6 +645,8 @@ struct RPCMethodRegistry {
         "envelope_v1",         // /pair + encrypted /rpc envelopes (HMAC-SHA256)
         "stream_ticket",       // stream_ticket RPC → single-use ?ticket= for /stream + /logs
         "video_stream",        // GET /stream (framed H.264, docs/remote-control.md)
+        "audio_stream",        // GET /stream kind 5 (CoreDeviceSystemAudio AAC-ELD)
+        "audio_capabilities", // audio_capabilities + phone_muted RPCs
         "remote_ui",           // GET /remote (browser control page)
         "page_source_filter",  // page_source{filter:{...}}
         "visible_only",        // page_source{visible_only:true} — viewport culling for long lists

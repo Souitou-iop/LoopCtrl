@@ -1,0 +1,62 @@
+{
+  "contractVersion": 1,
+  "spawn": {
+    "command": "loopctrl-desktop",
+    "args": [
+      "daemon",
+      "--http", "127.0.0.1:0",
+      "--control-addr", "127.0.0.1:0",
+      "--mirror",
+      "--mirror-addr", "127.0.0.1:0",
+      "--mirror-embed",
+      "--approval-mode", "external",
+      "--print-ready"
+    ],
+    "optionalArgs": [
+      "--policy", "payments_messages_deletions",
+      "--events-url", "http://127.0.0.1:<cmh_bridge_port>/events",
+      "--events-token", "<loopctrl_event_token>",
+      "--relay-url", "<relay_url>",
+      "--relay-token", "<relay_operator_token>",
+      "--fake"
+    ]
+  },
+  "readyOutputExample": {
+    "ready": true,
+    "version": "0.1.0-p0",
+    "approval_mode": "external",
+    "mcp_profile": "full",
+    "mcp_url": "http://127.0.0.1:50123/mcp",
+    "mcp_token": "<bearer_token>",
+    "control_url": "http://127.0.0.1:50124",
+    "control_token": "<admin_bearer_token>",
+    "mirror_view_url": "http://127.0.0.1:50125/#token=<view_token>",
+    "mirror_control_url": "http://127.0.0.1:50125/#token=<control_token>"
+  },
+  "controlEndpoints": {
+    "health": "GET /health",
+    "devices": "GET /api/v1/devices",
+    "tasks": "GET /api/v1/tasks",
+    "needs": "GET /api/v1/needs",
+    "decide": "POST /api/v1/needs/{id}/decide",
+    "takeover": "POST /api/v1/devices/{id}/takeover",
+    "handback": "POST /api/v1/devices/{id}/handback",
+    "stop": "POST /api/v1/devices/{id}/stop",
+    "stopAll": "POST /api/v1/stop-all",
+    "addEndpoint": "POST /api/v1/endpoints",
+    "relayDevices": "GET /api/v1/relay/devices",
+    "relayEnroll": "POST /api/v1/relay/enroll"
+  },
+  "webhookEvents": [
+    "device.online",
+    "device.state_changed",
+    "device.takeover",
+    "device.handback",
+    "device.handoff_requested",
+    "device.stopped",
+    "approval.requested",
+    "approval.decided",
+    "task.started",
+    "task.ended"
+  ]
+}

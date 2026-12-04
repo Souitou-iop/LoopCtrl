@@ -1382,6 +1382,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         // client sends is computed from these numbers. Cached after the first
         // call, so the cost is one-shot.
         "device_info",
+        "audio_capabilities", "phone_muted",
     ]
 
     /// These methods read CoreDevice's remote AX tree or capture a screenshot.
@@ -1404,6 +1405,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         // client pairs). On the main thread that froze the LoopCtrl screen
         // the user had just tapped Allow on.
         "device_info",
+        "audio_capabilities", "phone_muted",
     ]
 
     /// Methods that bypass the UI queue entirely and run on their own concurrent
@@ -1420,6 +1422,7 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         // The link's own queue serialises it; a dial waits a few seconds at
         // most and must not sit behind a UI call that is waiting on the link.
         "coredevice",
+        "audio_capabilities", "phone_muted",
         "resolve_app", "search_app", "search_apps",
         "list_apps", "installed_apps",
         // Waits up to a minute; each of its looks hops to the main thread on
@@ -1881,6 +1884,9 @@ final class LoopCtrlUITests: XCTestCase, UNUserNotificationCenterDelegate {
         CoreDeviceInput.onDisplayConfig = { ScreenStream.shared.nativeConfig($0) }
         CoreDeviceInput.onDisplayFrame = { data, keyframe, micros in
             ScreenStream.shared.nativeFrame(data, keyframe: keyframe, micros: micros)
+        }
+        CoreDeviceInput.onAudioFrame = { data, micros in
+            ScreenStream.shared.nativeAudio(data, micros: micros)
         }
         // Cut click-to-reflect latency: when a UI-mutating RPC completes,
         // capture a fresh frame instead of waiting for the next tick.

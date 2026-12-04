@@ -22,6 +22,15 @@ The relay may itself sit behind a Cloudflare Tunnel and Cloudflare Access: a ser
 token (`CF-Access-Client-Id` / `-Secret`) lets the phone and agents through, people sign
 in at Cloudflare ([server/connect/cloudflare/](../server/connect/cloudflare/README.md)).
 
+> **Role & boundary with the desktop client:** `/remote` remains the zero-install,
+> phone-served page for single-device direct access and emergency troubleshooting, and is
+> **feature-frozen** for multi-device orchestration, safety approval policies, task
+> history, and business integrations. Multi-device management, gateway policies, MCP,
+> and CY-Horizon integration live under [`desktop/`](../desktop/) (see
+> [desktop-architecture.md](desktop-architecture.md)); when a person operates `/remote`
+> directly while a desktop Gateway runs an agent task, the Gateway detects the person
+> activity in `STATE.people` and automatically pauses the agent (`user_took_over`).
+
 ## Trust
 
 - **Pairing and the v1 envelope stay end to end.** The relay sees `/pair`

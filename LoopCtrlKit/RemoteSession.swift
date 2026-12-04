@@ -245,7 +245,7 @@ final class RemoteSession {
     /// enough to show the pause and to administer the device, nothing that
     /// reads or touches the screen.
     static let allowedWhilePaused: Set<String> = [
-        "control", "device_info", "logs", "config", "stream_ack", "stream_ticket", "is_locked", "wait",
+        "control", "device_info", "audio_capabilities", "logs", "config", "stream_ack", "stream_ticket", "is_locked", "wait",
     ]
 
     /// A short, non-sensitive description of an action for the logs: where

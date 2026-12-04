@@ -175,6 +175,27 @@ final class CoreDeviceActionHandler: RPCActionHandler {
         switch method {
         case "device_info":
             return deviceInfo()
+        case "audio_capabilities":
+            let capabilities = CoreDeviceCapabilities.current()
+            return ([
+                "audioStream": .bool(capabilities.device["audioStream"]?.boolValue == true),
+                "mode": .string("CoreDeviceSystemAudio"),
+                "sample_rate": .int(48_000),
+                "channels": .int(2),
+                "phone_muted": .bool(CoreDeviceInput.shared.isPhoneMuted),
+            ], nil)
+        case "phone_muted":
+            guard let muted = params?["muted"]?.boolValue else {
+                return (nil, .invalidParams)
+            }
+            guard CoreDeviceInput.shared.setPhoneMuted(muted) else {
+                return (nil, .serverError("Unable to change media volume on this device"))
+            }
+            return ([
+                "muted": .bool(CoreDeviceInput.shared.isPhoneMuted),
+                "applied": .bool(true),
+                "mode": .string("media_volume"),
+            ], nil)
         case "ax_probe":
             return axProbe(cmd)
         case "page_source", "view_tree", "ui_tree":

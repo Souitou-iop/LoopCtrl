@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LoopCtrl WebMirror</title>
+<style>
+  :root { color-scheme: dark light; --bg:#0f1115; --card:#171a21; --fg:#e5e7eb; --muted:#9ca3af; --border:#2b303b; --accent:#2563eb; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#f4f5f7; --card:#ffffff; --fg:#111827; --muted:#6b7280; --border:#e5e7eb; }
+  }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--fg); font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif; display:flex; flex-direction:column; height:100vh; overflow:hidden; }
+  header { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 12px; background:var(--card); border-bottom:1px solid var(--border); font-size:12px; }
+  .left, .right { display:flex; align-items:center; gap:8px; }
+  select, button { background:var(--bg); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:4px 9px; font-size:12px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  .badge { padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; background:rgba(37,99,235,.16); color:#60a5fa; }
+  .badge.warn { background:rgba(217,119,6,.18); color:#fbbf24; }
+  main { flex:1; display:flex; align-items:center; justify-content:center; padding:10px; min-height:0; position:relative; }
+  canvas { max-width:100%; max-height:100%; background:#000; border-radius:18px; box-shadow:0 10px 30px rgba(0,0,0,.35); touch-action:none; }
+  #status { position:absolute; bottom:16px; left:50%; transform:translateX(-50%); background:rgba(0,0,0,.7); color:#fff; padding:4px 10px; border-radius:999px; font-size:11px; pointer-events:none; }
+</style>
+</head>
+<body>
+<header>
+  <div class="left">
+    <select id="dev"></select>
+    <span class="badge" id="mode">连接中…</span>
+  </div>
+  <div class="right" id="controls" hidden>
+    <button id="btn-back">返回</button>
+    <button id="btn-home">主屏幕</button>
+    <button id="btn-kf">刷新帧</button>
+  </div>
+</header>
+<main>
+  <canvas id="screen" width="402" height="874"></canvas>
+  <div id="status">等待画面…</div>
+</main>
+<script>
+(() => {
+  const hash = new URLSearchParams(location.hash.slice(1));
+  const token = hash.get('token') || location.hash.slice(1);
+  if (token) {
+    sessionStorage.setItem('loopctrl.mirror.token', token);
+    history.replaceState(null, '', location.pathname + location.search);
+  }
+  const activeToken = token || sessionStorage.getItem('loopctrl.mirror.token') || '';
+  const devSelect = document.getElementById('dev');
+  const modeBadge = document.getElementById('mode');
+  const controls = document.getElementById('controls');
+  const statusEl = document.getElementById('status');
+  const canvas = document.getElementById('screen');
+  const ctx = canvas.getContext('2d');
+
+  let ws = null;
+  let decoder = null;
+  let canControl = false;
+  let pressing = false;
+
+  function b64ToBytes(b64) {
+    if (!b64) return undefined;
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function setupDecoder(cfg) {
+    if (typeof VideoDecoder === 'undefined') {
+      statusEl.textContent = '浏览器不支持 WebCodecs';
+      return;
+    }
+    if (decoder && decoder.state !== 'closed') decoder.close();
+    canvas.width = cfg.width || 402;
+    canvas.height = cfg.height || 874;
+    decoder = new VideoDecoder({
+      output(frame) {
+        ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+        frame.close();
+        statusEl.hidden = true;
+      },
+      error() {
+        if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'keyframe' }));
+      }
+    });
+    decoder.configure({
+      codec: cfg.codec,
+      description: b64ToBytes(cfg.description),
+      optimizeForLatency: true
+    });
+  }
+
+  function connect(deviceID) {
+    if (ws) ws.close();
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(`${proto}//${location.host}/ws`);
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ type: 'hello', token: activeToken, device: deviceID || '' }));
+    };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'ready') {
+          canControl = !!msg.canControl;
+          controls.hidden = !canControl;
+          modeBadge.textContent = canControl ? '可触控接管' : '仅观看';
+          if (Array.isArray(msg.devices) && devSelect.options.length === 0) {
+            msg.devices.forEach(d => {
+              const opt = document.createElement('option');
+              opt.value = d.info.id;
+              opt.textContent = d.info.name;
+              if (d.info.id === msg.device) opt.selected = true;
+              devSelect.appendChild(opt);
+            });
+          }
+        } else if (msg.type === 'config') {
+          setupDecoder(msg);
+        } else if (msg.type === 'state') {
+          if (msg.paused) {
+            modeBadge.textContent = '机主已暂停';
+            modeBadge.classList.add('warn');
+          }
+        } else if (msg.type === 'error') {
+          statusEl.hidden = false;
+          statusEl.textContent = msg.message || '流连接错误';
+        }
+        return;
+      }
+      if (!decoder || decoder.state !== 'configured') return;
+      const buf = new Uint8Array(ev.data);
+      if (buf.length < 10) return;
+      const key = (buf[0] & 1) !== 0;
+      const ts = Number(new DataView(ev.data).getBigUint64(1, false));
+      try {
+        decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ts, data: buf.subarray(9) }));
+      } catch (_) {}
+    };
+    ws.onclose = (ev) => {
+      statusEl.hidden = false;
+      statusEl.textContent = ev.reason || '已断开';
+    };
+  }
+
+  function normCoords(e) {
+    const r = canvas.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(1, (e.clientX - r.left) / (r.width || 1))),
+      y: Math.max(0, Math.min(1, (e.clientY - r.top) / (r.height || 1)))
+    };
+  }
+
+  function sendTouch(a, e) {
+    if (!canControl || !ws || ws.readyState !== 1) return;
+    const p = normCoords(e);
+    ws.send(JSON.stringify({ type: 'touch', a, x: p.x, y: p.y }));
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    if (!canControl) return;
+    pressing = true;
+    canvas.setPointerCapture(e.pointerId);
+    sendTouch('down', e);
+  });
+  canvas.addEventListener('pointermove', e => { if (pressing) sendTouch('move', e); });
+  canvas.addEventListener('pointerup', e => { if (pressing) { pressing = false; sendTouch('up', e); } });
+  canvas.addEventListener('pointercancel', e => { if (pressing) { pressing = false; sendTouch('cancel', e); } });
+
+  document.getElementById('btn-back').onclick = () => ws?.send(JSON.stringify({ type: 'key', key: 'back' }));
+  document.getElementById('btn-home').onclick = () => ws?.send(JSON.stringify({ type: 'key', key: 'home' }));
+  document.getElementById('btn-kf').onclick = () => ws?.send(JSON.stringify({ type: 'keyframe' }));
+  devSelect.onchange = () => connect(devSelect.value);
+
+  setInterval(() => { if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'ping' })); }, 20000);
+  connect(hash.get('device') || '');
+})();
+</script>
+</body>
+</html>

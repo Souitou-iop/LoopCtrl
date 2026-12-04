@@ -199,6 +199,7 @@ final class ScreenStream {
                 self.log("screen already captured by another client — using screenshots")
             }
             self.viewers[id] = viewer
+            _ = CoreDeviceInput.shared.startAudio()
             let lane = self.lane(for: viewer, quality: request.quality)
             viewer.lane = lane
             // Decide the lane's source before the viewer is attached: a
@@ -298,6 +299,7 @@ final class ScreenStream {
         self.sendStateToViewers()
         Self.onViewersChange?(viewers.count)
         if !lanes.contains(where: \.native) { CoreDeviceInput.shared.stopDisplay() }
+        CoreDeviceInput.shared.stopAudio()
         if !lanes.contains(where: { $0.native && $0.codec == .h264 }) { resetH264Decoder() }
         if viewers.isEmpty {
             nativeYielded = false
@@ -822,6 +824,14 @@ final class ScreenStream {
                 self.decodeNativeFrame(unit, keyframe: keyframe, micros: stamp)
             }
             self.changedAt = CACurrentMediaTime()
+        }
+    }
+
+    /// Fan out raw CoreDeviceSystemAudio AAC-ELD access units as stream kind 5.
+    func nativeAudio(_ unit: Data, micros: UInt64) {
+        queue.async {
+            guard self.broadcast == nil else { return }
+            for viewer in self.viewers.values { viewer.sendAudio(unit, micros: micros) }
         }
     }
 
@@ -1855,6 +1865,11 @@ private final class Viewer {
         if acks { sent.append(Sent(micros: micros, bytes: message.count, at: CACurrentMediaTime())) }
         write(message)
         return false
+    }
+
+    func sendAudio(_ unit: Data, micros: UInt64) {
+        guard !closed, let message = sealer.audio(timestampMicros: micros, accessUnit: unit) else { return }
+        write(message, counted: false)
     }
 
     /// Whether frames are queueing on the way to this viewer. Always false

@@ -75,6 +75,9 @@ struct CoreDeviceCapabilities {
             "wait_for": ready,
             "run_steps": true,
             "system_broadcast": ready,
+            "audio_stream": ready,
+            "audio_capabilities": true,
+            "phone_muted": ready,
         ]
         // The tree needs the AX service, which does not answer on a cellular-only
         // link (input and the display stream do). Clients read this before
@@ -118,6 +121,7 @@ struct CoreDeviceCapabilities {
             "notification_center", "control_center", "rotate", "power",
             "action_button", "is_locked", "lock", "unlock", "button", "button_phases", "touch_stream", "input_space", "coredevice_link",
             "brightness_keys", "coredevice_tree", "system_broadcast",
+            "audio_stream", "audio_capabilities",
         ]
         if !treeReady { tags.removeAll { $0 == "coredevice_tree" } }
         if !hasActionButton { tags.removeAll { $0 == "action_button" } }
@@ -136,7 +140,7 @@ struct CoreDeviceCapabilities {
                 "double_tap", "run_steps", "app_switcher", "notification_center",
                 "control_center", "rotate", "power", "action_button", "is_locked",
                 "lock", "unlock", "button_phases", "touch_stream", "input_space", "brightness_keys",
-                "system_broadcast",
+                "system_broadcast", "audio_stream", "phone_muted",
             ]
             tags.removeAll { blocked.contains($0) }
         }
@@ -148,7 +152,10 @@ struct CoreDeviceCapabilities {
             "supports_siri": .bool(supportsSiri),
             "orientation_control": .bool(ready),
             "screen_recording": .bool(false),
-            "audio_output": .bool(false),
+            "audio_output": .bool(ready),
+            "audio_stream": .bool(ready),
+            "audioStream": .bool(ready),
+            "audio_mode": .string("CoreDeviceSystemAudio"),
             "list_apps": .bool(true),
             "process_control": .bool(ready),
             "lock_state": .bool(true),
@@ -162,7 +169,7 @@ struct CoreDeviceCapabilities {
             supportsSiri: supportsSiri,
             orientationControl: ready,
             screenRecording: false,
-            audioOutput: false,
+            audioOutput: ready,
             appList: true,
             processControl: ready,
             lockState: true,

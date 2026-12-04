@@ -9,6 +9,13 @@ LoopCtrl.xcodeproj/
 # macOS
 .DS_Store
 
+# Local environment files
+.env
+*.env
+.env.*
+!*.env.example
+!versions.env
+
 # Xcode user state
 xcuserdata/
 *.xcuserstate
@@ -43,3 +50,7 @@ HANDOFF-*.md
 
 # CodeGraph index
 .codegraph/
+
+# Desktop Go gateway & binaries
+desktop/bin/
+desktop/dist/
